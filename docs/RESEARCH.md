@@ -353,6 +353,30 @@ Presentation: the game flips with flags 0 and the mod's in-between Flip uses DDF
 the display under Wine. `VSync = on` calls WaitForVerticalBlank before each Flip; whether Wine's answers with the real
 blank is not known, so the log measures 20 of them at start. The default is off (as before) until compared.
 
+### Subpixel precision (T7): investigated, not implemented
+
+Buggy draws with Glide, so multiplying its screen coordinates by 8 was enough. Here the game rasterizes in software and
+whole pixels go all the way into its hand-written fillers:
+
+| Stage | Where | Precision |
+| --- | --- | --- |
+| projection, meshes and trails | FUN_004B5370 / 004B78C0 | rounded to whole pixels |
+| clipping | FUN_004B3350, 004B45A0 | integers; polygons filed with 16-bit x, y |
+| projection, sorted list | FUN_00434A10 / 00434C00 | rounded; FUN_00494C60 stores 16-bit x, y |
+| mask rasterizers, MMX (FUN_004CB210) | 004C76C0, 004C7FE0, 004CE050, 004CE4F0 | edges start at x << 16; slopes from a reciprocal table indexed by whole rows |
+| mask rasterizers, plain (FUN_004C70C0) | 004B9E90, 004BCC80, 004CB6C0, 004CC9B0 | the same |
+| sorted list, 16-bit (FUN_00494FB0) | 0043A180, 0042D880 | x87 float edges, set up from the integers |
+
+Each filler sorts its vertices and sets up its edges inline; no setup routine is shared (FUN_004C7370 and its like
+are shading tables). A fraction needs: the projections and the integer clipper to keep it (coordinates x8 fit 16 bits:
+1728 x 8), and every filler to start its edges at the first whole row below the vertex, step them from that exact x, and
+move its texture and shade gradients by the same amount. With the MMX renderer that is 4 mask fillers and 2 list
+fillers plus the clipper, in assembly, before anything looks different; a missed place draws garbage.
+
+A cheaper way to the same visible result is a finer picture: drawing at 2x (3456 x 960) and scaling down halves the
+vertex snapping and smooths the edges with the fillers unchanged. It needs the 480-row items listed below and costs
+about 4 times the rasterization (about 1.7 ms a frame today at 1728 x 480).
+
 ### A taller picture (higher internal resolution), not implemented
 
 Wanted later as a menu option (960x720, 1280x960, 1440x1080, 1920x1080). What it needs besides the above:
