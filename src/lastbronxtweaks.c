@@ -37,7 +37,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#define VERSION "0.7.3"
+#define VERSION "0.7.4"
 #define SECTION "LastBronxTweaks"
 #define INI_MAX 32768
 #define GAME_RATE 60                 /* logic steps per second the game is made for */
@@ -170,6 +170,7 @@ static void Log(const char *fmt, ...)
 }
 
 static void CheckIni(void);
+static void MeasureBlank(void);
 
 /* ---- interpolation (INI FrameRate) ----
  *
@@ -184,6 +185,9 @@ static void CheckIni(void);
  * step (1) at alpha of that time, so what is on screen runs up to one step behind. Only fights (and replays and demos,
  * which run FUN_00443460); menus, pause, movies and camera cuts show the game's own frames. */
 
+#define SPRITES_AT   0x1606300u  /* the 2D lists: 6 blocks of 520 {used, x, y, image, flags} */
+#define SPRITE_BLOCKS 6
+#define SPRITES      (SPRITE_BLOCKS * 520)
 #define CAMERA_EYE   0x2124D18u  /* three floats; the fight camera's look-at point follows */
 #define CAMERA_AT    0x2124D24u
 #define STATE_AT     0xB478F0u   /* matrices (B478F0 for trails, B47920 for meshes), centre, focal lengths, light */
@@ -245,9 +249,11 @@ static struct {
     LONGLONG last_flip;
     int last_what;
     double last_in_turn, camera_move, camera_turn, present_sum, present_high;
-    int camera_cuts, long_gaps, presents, sprites, sprite_steps;
+    int camera_cuts, long_gaps, presents, sprites, sprite_steps, sprites_moved, sprites_far;
 } g_stat;
-static float g_camera[2][6];              /* eye and look-at point of the last two steps drawn */
+static int g_sprite[2][SPRITES][5];       /* the 2D lists of the last two steps drawn */
+static int g_capture;                     /* INI Capture: pictures of a few steps written to disk */
+static int g_vsync;                       /* INI VSync: wait for the vertical blank before each Flip */static float g_camera[2][6];              /* eye and look-at point of the last two steps drawn */
 
 /* what the game's drawing consumes, as it was before the step was drawn */
 static const unsigned int g_saved_at[] = {0x161A9CC, 0x161A9AC, 0x1615E70, 0x161A978, 0x16062F8, 0x16062FC, 0x1615E68,
@@ -846,6 +852,7 @@ static int __cdecl SurfacesReady(void)
         IDirectDrawSurface_Flip(primary, NULL, DDFLIP_WAIT);
     }
     Log("buffers blanked");
+    MeasureBlank();
     return 1;
 }
 
@@ -1225,6 +1232,8 @@ static int __cdecl Locked(DDSURFACEDESC *d)
         for (i = 0; i < SAVED; i++)
             g_before[i] = *(const volatile unsigned int *)g_saved_at[i];
         g_before_turn = g_turn;
+        memcpy(g_sprite[0], g_sprite[1], sizeof g_sprite[0]);
+        memcpy(g_sprite[1], (const void *)SPRITES_AT, sizeof g_sprite[1]);
         memcpy(g_camera[0], g_camera[1], sizeof g_camera[0]);
         memcpy(g_camera[1], (const void *)CAMERA_EYE, 12);
         memcpy(g_camera[1] + 3, (const void *)CAMERA_AT, 12);
@@ -1557,6 +1566,24 @@ static unsigned int Between(unsigned int from, unsigned int to, float alpha, int
     return (unsigned int)v;
 }
 
+/* The 2D pictures that moved between the two steps (same place in the list, same image) are put part of the way; what
+ * stays put (the HUD, text) is as the step has it either way. A long jump is a different thing in the same place. */
+static void TweenSprites(float alpha)
+{
+    int (*list)[5] = (int (*)[5])SPRITES_AT;
+    int i;
+
+    for (i = 0; i < SPRITES; i++) {
+        const int *a = g_sprite[0][i], *b = g_sprite[1][i];
+        int dx = b[1] - a[1], dy = b[2] - a[2];
+
+        if (!a[0] || !b[0] || a[3] != b[3] || (!dx && !dy) || abs(dx) > 96 || abs(dy) > 96)
+            continue;
+        list[i][1] = a[1] + (int)floorf(dx * alpha + 0.5f);
+        list[i][2] = a[2] + (int)floorf(dy * alpha + 0.5f);
+    }
+}
+
 /* One picture at "alpha" into the game's back buffer: the main loop's drawing (0x4AE2C0 on) done again. */
 static void DrawFrame(float alpha, int filled, int sky_between)
 {
@@ -1573,6 +1600,8 @@ static void DrawFrame(float alpha, int filled, int sky_between)
     }
     g_sky_drawn = 0;
     g_filled = 0;
+    if (sky_between)             /* the snapshot before is the step before's */
+        TweenSprites(alpha);
 
     /* the coverage mask, as the main loop sets it up */
     if (state == 5)
@@ -1611,6 +1640,9 @@ static void DrawFrame(float alpha, int filled, int sky_between)
     Call(0x41BF10, 0);
 }
 
+/* The 2D lists as they are now, and back. */
+static int g_sprite_now[SPRITES][5];
+
 static void WaitUntil(LONGLONG due)
 {
     LARGE_INTEGER t;
@@ -1644,6 +1676,64 @@ static int Hold(unsigned short *hold, int back)
     }
     IDirectDrawSurface_Unlock(g_own, NULL);
     return 1;
+}
+
+static struct {
+    double sum, most;
+    int n;
+} g_blank;                                /* time spent waiting for the vertical blank */
+
+/* INI VSync = on: the Flip that follows is made right after the display's vertical blank begins, if Wine's DirectDraw
+ * tells when that is (the log's measurement says). */
+static void WaitBlank(void)
+{
+    IDirectDraw *dd = GAME_PTR(IDirectDraw, ADDR_DDRAW);
+    LARGE_INTEGER a, b;
+    double ms;
+
+    if (!g_vsync || !dd || !g_qpc_freq)
+        return;
+    QueryPerformanceCounter(&a);
+    IDirectDraw_WaitForVerticalBlank(dd, DDWAITVB_BLOCKBEGIN, NULL);
+    QueryPerformanceCounter(&b);
+    ms = (b.QuadPart - a.QuadPart) * 1000.0 / g_qpc_freq;
+    g_blank.sum += ms;
+    g_blank.n++;
+    if (ms > g_blank.most)
+        g_blank.most = ms;
+}
+
+/* Once: what DirectDraw says of the display, and how far apart its vertical blanks come (20 of them). */
+static void MeasureBlank(void)
+{
+    static int done;
+    IDirectDraw *dd = GAME_PTR(IDirectDraw, ADDR_DDRAW);
+    LARGE_INTEGER freq, last, t;
+    double ms, low = 1e9, high = 0, sum = 0;
+    DWORD hz = 0;
+    HRESULT hr, waited = DD_OK;
+    int i;
+
+    if (done || !dd)
+        return;
+    done = 1;
+    QueryPerformanceFrequency(&freq);
+    hr = IDirectDraw_GetMonitorFrequency(dd, &hz);
+    IDirectDraw_WaitForVerticalBlank(dd, DDWAITVB_BLOCKBEGIN, NULL);
+    QueryPerformanceCounter(&last);
+    for (i = 0; i < 20 && SUCCEEDED(waited); i++) {
+        waited = IDirectDraw_WaitForVerticalBlank(dd, DDWAITVB_BLOCKBEGIN, NULL);
+        QueryPerformanceCounter(&t);
+        ms = (t.QuadPart - last.QuadPart) * 1000.0 / freq.QuadPart;
+        last = t;
+        sum += ms;
+        if (ms < low)
+            low = ms;
+        if (ms > high)
+            high = ms;
+    }
+    Log("display: %lu Hz (%08lX); vertical blank waits %08lX, apart %.3f to %.3f ms, average %.3f", hz, hr, waited,
+        low, high, i ? sum / i : 0.0);
 }
 
 /* A Flip is about to happen: the time since the one before. */
@@ -1712,13 +1802,128 @@ static void Report(int frames, int dropped, int cuts, int steps, double drawn_ms
         g_stat.gap_n ? g_stat.gap_sum / g_stat.gap_n : 0.0, g_stat.gaps[0], g_stat.gaps[1], g_stat.gaps[2],
         g_stat.gaps[3], g_stat.gaps[4], g_stat.gaps[5], g_stat.gaps[6], g_stat.gaps[7]);
     Log("  camera: most moved %.2f and turned %.1f degrees in a step, %d cuts; long gaps %d; in-between Flip call "
-        "%.2f ms (most %.2f); 2D sprites not tweened %.1f a step", g_stat.camera_move, g_stat.camera_turn,
+        "%.2f ms (most %.2f); 2D sprites %.1f a step, moved and tweened %.2f a step, jumped %d", g_stat.camera_move, g_stat.camera_turn,
         g_stat.camera_cuts, g_stat.long_gaps, g_stat.presents ? g_stat.present_sum / g_stat.presents : 0.0,
-        g_stat.present_high, g_stat.sprite_steps ? (double)g_stat.sprites / g_stat.sprite_steps : 0.0);
+        g_stat.present_high, g_stat.sprite_steps ? (double)g_stat.sprites / g_stat.sprite_steps : 0.0,
+        g_stat.sprite_steps ? (double)g_stat.sprites_moved / g_stat.sprite_steps : 0.0, g_stat.sprites_far);
+    if (g_blank.n)
+        Log("  vertical sync on: waited %.2f ms a Flip (most %.2f)", g_blank.sum / g_blank.n, g_blank.most);
+    memset(&g_blank, 0, sizeof g_blank);
     Log("  step's picture ready %.2f ms after the step began (most %.2f); shown %.2f ms from the step's end "
         "(%.2f to %.2f): the screen runs that much behind the step", g_stat.ready_n ? g_stat.ready_sum /
         g_stat.ready_n : 0.0, g_stat.ready_high, g_stat.step_n ? g_stat.step_sum / g_stat.step_n : 0.0,
         g_stat.step_low, g_stat.step_high);
+}
+
+/* ---- capture (INI Capture = 1): what is in an in-between picture, to look at ---- */
+
+/* Writes our surface's picture ("pixels", 16-bit, g_wide_w x 480) as a BMP next to the mod. */
+static void WriteBmp(const char *name, int set, const unsigned short *pixels)
+{
+    static unsigned char line[1920 * 3 + 4];
+    int w = g_wide_w, h = VIEW_H, row = (w * 3 + 3) & ~3, x, y;
+    int is555 = GAME_INT(ADDR_PIXEL_FORMAT) == 0x22B;
+    char path[MAX_PATH + 32], *slash;
+    BITMAPFILEHEADER file;
+    BITMAPINFOHEADER info;
+    FILE *f;
+
+    lstrcpynA(path, g_inipath, MAX_PATH);
+    slash = strrchr(path, '\\');
+    if (!slash)
+        return;
+    sprintf(slash + 1, "lbt-capture%d-%s.bmp", set, name);
+    f = fopen(path, "wb");
+    if (!f)
+        return;
+    memset(&file, 0, sizeof file);
+    memset(&info, 0, sizeof info);
+    file.bfType = 0x4D42;
+    file.bfOffBits = sizeof file + sizeof info;
+    file.bfSize = file.bfOffBits + row * h;
+    info.biSize = sizeof info;
+    info.biWidth = w;
+    info.biHeight = h;
+    info.biPlanes = 1;
+    info.biBitCount = 24;
+    fwrite(&file, sizeof file, 1, f);
+    fwrite(&info, sizeof info, 1, f);
+    for (y = h - 1; y >= 0; y--) {
+        for (x = 0; x < w; x++) {
+            unsigned int p = pixels[y * w + x];
+            line[3 * x] = (unsigned char)((p & 31) << 3);
+            line[3 * x + 1] = (unsigned char)(is555 ? (p >> 5 & 31) << 3 : (p >> 5 & 63) << 2);
+            line[3 * x + 2] = (unsigned char)((is555 ? p >> 10 & 31 : p >> 11) << 3);
+        }
+        fwrite(line, 1, row, f);
+    }
+    fclose(f);
+}
+
+/* How much of two pictures differs, and where. */
+static void Compare(const char *what, const unsigned short *a, const unsigned short *b)
+{
+    int x, y, n = 0, x0 = g_wide_w, x1 = -1, y0 = VIEW_H, y1 = -1;
+
+    for (y = 0; y < VIEW_H; y++)
+        for (x = 0; x < g_wide_w; x++)
+            if (a[y * g_wide_w + x] != b[y * g_wide_w + x]) {
+                n++;
+                if (x < x0) x0 = x;
+                if (x > x1) x1 = x;
+                if (y < y0) y0 = y;
+                if (y > y1) y1 = y;
+            }
+    Log("  capture: %s: %.2f%% of the pixels differ, within x %d..%d y %d..%d", what,
+        n * 100.0 / (g_wide_w * VIEW_H), x0, x1, y0, y1);
+}
+
+static void DrawFrame(float alpha, int filled, int sky_between);
+static int Hold(unsigned short *hold, int back);
+
+/* Every 300 tweened steps, three times a run: the step before (a), the in-between picture (b), the step's own (c), and
+ * the step replayed at its own pose (r), which should be the same as c. "when" is 0 before the step's frames are
+ * drawn, 1 after. */
+static void Capture(int when, int filled)
+{
+    static unsigned short *shot[4];
+    static int steps, sets, armed;
+    int i;
+
+    if (!g_capture || sets >= 3)
+        return;
+    if (!shot[0]) {
+        for (i = 0; i < 4; i++)
+            shot[i] = VirtualAlloc(NULL, 1920 * VIEW_H * 2, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (!shot[0] || !shot[1] || !shot[2] || !shot[3]) {
+            g_capture = 0;
+            return;
+        }
+    }
+    if (when == 0) {
+        steps++;
+        if (steps % 300 == 299)
+            Hold(shot[0], 0);                    /* the step's picture: the next one's "before" */
+        armed = steps % 300 == 0;
+        if (armed)
+            Hold(shot[2], 0);
+        return;
+    }
+    if (!armed)
+        return;
+    armed = 0;
+    Hold(shot[1], 0);                            /* the last in-between picture drawn */
+    DrawFrame(1.0f, filled, 1);
+    Hold(shot[3], 0);
+    sets++;
+    Log("  capture %d written (lbt-capture%d-a/b/c/r.bmp)", sets, sets);
+    Compare("the step replayed against the step", shot[3], shot[2]);
+    Compare("the in-between against the step", shot[1], shot[2]);
+    Compare("the step before against the step", shot[0], shot[2]);
+    WriteBmp("a", sets, shot[0]);
+    WriteBmp("b", sets, shot[1]);
+    WriteBmp("c", sets, shot[2]);
+    WriteBmp("r", sets, shot[3]);
 }
 
 static struct {
@@ -1789,6 +1994,8 @@ static void Tween(IDirectDrawSurface *primary)
         return;
     for (i = 0; i < SAVED; i++)
         after[i] = *(const volatile unsigned int *)g_saved_at[i];
+    memcpy(g_sprite_now, (const void *)SPRITES_AT, sizeof g_sprite_now);
+    Capture(0, filled);
 
     for (i = 0; i < n; i++) {
         LONGLONG due = g_turn_start + (LONGLONG)(alpha[i] * (double)step);
@@ -1824,6 +2031,7 @@ static void Tween(IDirectDrawSurface *primary)
             break;                              /* left in the surface for the game's Flip */
         FillAround();
         Stretch();
+        WaitBlank();
         CountFlip(0);
         QueryPerformanceCounter(&t0);
         IDirectDrawSurface_Flip(primary, NULL, DDFLIP_WAIT);
@@ -1834,6 +2042,9 @@ static void Tween(IDirectDrawSurface *primary)
         if (ms > g_stat.present_high)
             g_stat.present_high = ms;
     }
+    if (held)
+        Capture(1, filled);
+    memcpy((void *)SPRITES_AT, g_sprite_now, sizeof g_sprite_now);
     for (i = 0; i < SAVED; i++)
         *(volatile unsigned int *)g_saved_at[i] = after[i];
 
@@ -1860,19 +2071,25 @@ static void Tween(IDirectDrawSurface *primary)
 
 }
 
-/* The 2D pictures the overlay draws (FUN_0048E930): they are placed by the step and stay there between steps. */
+/* The 2D pictures listed: how many, and how many moved since the step before. */
 static void CountSprites(void)
 {
-    int block, i;
+    int i;
 
-    for (block = 0; block < 5; block++) {
-        const volatile int *used = (const volatile int *)(0x16C522C + block * 0xC88);
-        const volatile int *entry = (const volatile int *)(0x1608BAC + block * 0x28A0);
-        if ((unsigned int)used == 0x16C77C4 || !*used)
+    for (i = 0; i < SPRITES; i++) {
+        const int *a = g_sprite[0][i], *b = g_sprite[1][i];
+        if (!b[0])
             continue;
-        for (i = 0; i < 0x208; i++, entry += 5)
-            if (entry[-3] && entry[0] < 400)
-                g_stat.sprites++;
+        g_stat.sprites++;
+        if (a[0] && a[3] == b[3] && (a[1] != b[1] || a[2] != b[2])) {
+            if (abs(b[1] - a[1]) > 96 || abs(b[2] - a[2]) > 96)
+                g_stat.sprites_far++;
+            else {
+                if (g_stat.sprites_moved++ < 6)
+                    Log("  a 2D sprite moved: image %d, block %d, %d,%d to %d,%d", b[3], i / 520, a[1], a[2], b[1],
+                        b[2]);
+            }
+        }
     }
     g_stat.sprite_steps++;
 }
@@ -1926,6 +2143,7 @@ static void __cdecl BeforeFlip(void)
     Interpolate();
     FillAround();
     Stretch();
+    WaitBlank();
     CountFlip(1);
     g_drew3d = 0;
     g_sky_drawn = 0;
@@ -2378,6 +2596,16 @@ static void ReadRate(void)
     int asked, rate = GAME_RATE, i, best = 1000;
     static int said;
 
+    g_capture = GetPrivateProfileIntA(SECTION, "Capture", 0, g_inipath) != 0;
+    {
+        static int said = -1;
+        GetPrivateProfileStringA(SECTION, "VSync", "off", text, sizeof text, g_inipath);
+        g_vsync = !lstrcmpiA(text, "on");
+        if (g_vsync != said) {
+            said = g_vsync;
+            Log("vertical sync %s", g_vsync ? "on: each Flip waits for the vertical blank" : "off");
+        }
+    }
     GetPrivateProfileStringA(SECTION, "FrameRate", "120", text, sizeof text, g_inipath);
     asked = atoi(text);                        /* "native" reads as 0 */
     for (i = 0; asked > 0 && i < (int)(sizeof rates / sizeof rates[0]); i++)

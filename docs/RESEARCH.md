@@ -333,6 +333,26 @@ game's drawing and is not re-run).
 The long gaps between flips are not explained yet; the log now shows the first ones of each window with the kind of
 flip and its time into the step, and how long the mod's Flip calls take.
 
+### The 2D sprites, the cloth, captures and vertical sync (mod 0.7.4)
+
+The 2D lists are at 0x1606300: 6 blocks of 520 entries {used, x, y, image, flags}, filled by FUN_00488690 (positions on
+an 8 px tile grid) and FUN_00488790, drawn by FUN_0048E930 and FUN_004896D0. The callers found are screen code (HUD,
+menus); none of the 3D drawing functions is among them, so the about 35 a step seen in fights are very likely the HUD.
+0.7.4 does not assume it: it compares each slot with the step before, tweens the ones that moved (same image, under
+96 px) and logs how many did.
+
+The cloth and hair chains are simulated by FUN_00416320 and drawn segment by segment with their own matrices
+(FUN_004168F0 calls FUN_00433690), so the recorded draws include them and their matrices are interpolated; the
+simulation itself is not re-run and need not be.
+
+`Capture = 1` writes, three times a run, four pictures of one tweened step: the step before (a), the in-between (b),
+the step (c) and the step replayed at its own pose (r). r against c shows what the replay draws differently (it should
+be nothing); b against a and c shows what is not moving.
+
+Presentation: the game flips with flags 0 and the mod's in-between Flip uses DDFLIP_WAIT; neither is known to wait for
+the display under Wine. `VSync = on` calls WaitForVerticalBlank before each Flip; whether Wine's answers with the real
+blank is not known, so the log measures 20 of them at start. The default is off (as before) until compared.
+
 ### A taller picture (higher internal resolution), not implemented
 
 Wanted later as a menu option (960x720, 1280x960, 1440x1080, 1920x1080). What it needs besides the above:
