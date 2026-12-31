@@ -201,6 +201,24 @@ Not verified in the game: that the list of places is complete (a missed one woul
 list drawn by FUN_00494FB0 holds screen-space 2D, which would appear shifted left; object culling in the game logic,
 which may drop objects at the sides; 2D backdrops made for 640 columns, which leave the sides black.
 
+### Backdrop, pause and culling (mod 0.5.0)
+
+**The sky is a whole panorama.** `Scroll/SKY16_n.bin` (SZDD compressed) is 2560 x 640 pixels, 16-bit, all the way
+round (`SKY16S_n` 1280 x 640 for the 320 modes); loaded to the buffer at 0x16C45A4 and drawn by FUN_00488F70
+(struct 0x16C45A8) through the coverage mask, from a column that follows the camera, either before the 3D (FUN_004896D0)
+or after it (FUN_0048E930). Its source pointer just runs on past the end of a row into the next one. So no stretching
+or mirroring is needed: the mod draws it W columns wide starting (W-640)/2 to the left (hook at its entry; the width
+and view x operands at 0x48900B, 0x48901C, 0x489081 read ours). Vertical scrolling and speed are the game's. There is
+no `Background` option. Stages without a panorama (and the sky option off) are filled with a colour by FUN_0041C160,
+which covers the whole surface; the mod notes that so it does not blank the sides afterwards.
+
+**Pause.** The game keeps a half-brightness copy of its 640 columns (FUN_004AD800 / 004AD980). The mod halves the side
+columns once when the copy is taken and leaves them while paused.
+
+**Culling.** The object drawing path (FUN_00433690 -> FUN_004B5370 -> FUN_004B3350) has no visibility test beyond
+clipping each polygon to the view width, which is W. Whether the state functions that call it choose what to draw by
+view angle has not been established: nothing was changed. Look for objects appearing or vanishing at the sides.
+
 ### A taller picture (higher internal resolution), not implemented
 
 Wanted later as a menu option (960x720, 1280x960, 1440x1080, 1920x1080). What it needs besides the above:

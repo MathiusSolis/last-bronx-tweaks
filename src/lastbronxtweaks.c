@@ -32,7 +32,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#define VERSION "0.4.0"
+#define VERSION "0.5.0"
 #define GAME_RATE 60                 /* logic steps per second the game is made for */
 
 #define ADDR_LOOP_CHECK 0x4AE1B3u    /* main loop, after the messages: cmp [1649D14h], ebp */
@@ -83,6 +83,17 @@
 #define ADDR_CENTRE_X        0xB479D0u
 #define ADDR_CENTRE_XF       0x59FEC0u
 #define VIEW_H               480         /* rows of the game's picture */
+/* the sky and the pause screen */
+#define ADDR_SKY_DRAW        0x488F70u   /* draws the sky panorama through the mask (fastcall x, y; image, flag) */
+#define ADDR_SKY_WIDTH_1     0x48900Bu   /* in it, 16-bit: mov eax, [0B47424h], the width drawn */
+#define ADDR_SKY_WIDTH_2     0x48901Cu
+#define ADDR_SKY_VIEW_X      0x489081u   /* and mov eax, [1649D04h], where it starts */
+#define ADDR_SKY_IMAGE       0x16C45A8u  /* the panorama: its pixels first */
+#define ADDR_FILL_COLOUR     0x41C160u   /* fills the whole back buffer with the background colour */
+#define ADDR_PAUSE_COPY      0x4AD801u   /* FUN_004AD800 copies the frame to dim it for the pause: mov eax, [1649CF0h] */
+#define ADDR_PAUSE_KEPT      0x1649D10u  /* that copy, once made */
+#define ADDR_PAUSED          0x1649CD4u
+#define ADDR_PIXEL_FORMAT    0x5BF4F4u   /* 22Bh = 555 */
 
 #define ADDR_MODE_W     0x59B1B8u    /* the mode the game asks for */
 #define ADDR_MODE_H     0x59B1BCu
@@ -110,6 +121,10 @@ static unsigned char *g_mask;
 static unsigned char *g_mask2d;      /* where FUN_00488F70 starts in it */
 static int g_drew3d;                 /* this frame's sides belong to the 3D */
 static int g_view_x_3d;              /* the view x the 3D base is made with */
+static volatile int g_sky_w, g_sky_x; /* the width and view x FUN_00488F70 is to use */
+static int g_sky_drawn;              /* this frame's sky has been drawn over the sides */
+static volatile unsigned char g_filled;   /* this frame was filled with the background colour */
+static int g_dimmed;                 /* the sides hold the dimmed picture of a pause */
 static int g_mark;                   /* INI MarkWideArea: paint the unused area blue */
 
 static void Log(const char *fmt, ...)
@@ -353,7 +368,7 @@ static void FillAround(void)
         colour = g_mark ? 0x001F : 0;
     Fill(back, 0, 0, g_frame_w, g_dy, colour);
     Fill(back, 0, g_dy + 480, g_frame_w, g_frame_h, colour);
-    if (g_drew3d)
+    if (g_drew3d || (g_dimmed && GAME_INT(ADDR_PAUSED)))
         return;
     Fill(back, 0, g_dy, g_dx, g_dy + 480, colour);
     Fill(back, g_dx + 640, g_dy, g_frame_w, g_dy + 480, colour);
@@ -410,6 +425,7 @@ static void CreateOwn(void)
     } else if (w > g_screen_w - g_screen_w / 100) {
         w = g_screen_w;
     }
+    g_dimmed = 0;
     SetRect(&g_src, (g_wide_w - g_visible_w) / 2, 0, (g_wide_w - g_visible_w) / 2 + g_visible_w, g_wide_h);
     SetRect(&g_dest, (g_screen_w - w) / 2, (g_screen_h - h) / 2, (g_screen_w - w) / 2 + w,
             (g_screen_h - h) / 2 + h);
@@ -553,8 +569,74 @@ __attribute__((naked)) static void ViewportHook(void)
             "ret" : : "i"(AfterViewport));
 }
 
-/* Before the 3D of a frame is rasterized: its base goes to the surface's left edge, and the sides are blanked (the
- * game does not clear the picture, and the 3D need not cover all of it). */
+/* The sky is a 2560 x 640 panorama all the way round, drawn from a column set by the camera: draw it as wide as the
+ * 3D, starting that much to the left, so the sides show what is there. (The game reads on past a row's end into the
+ * next row, which continues the panorama a line lower; that holds at any width.) */
+typedef void (__attribute__((fastcall)) *SkyFn)(int x, int y, const void *image, int flag);
+static volatile SkyFn g_sky_original;
+
+__attribute__((fastcall, force_align_arg_pointer))
+static void SkyHook(int x, int y, const void *image, int flag)
+{
+    static int logged;
+    int wide = image == (const void *)ADDR_SKY_IMAGE && GAME_INT(ADDR_MODE_BPP) == 16 && Wide3D();
+
+    g_sky_x = GAME_INT(ADDR_VIEW_X);
+    g_sky_w = GAME_INT(ADDR_2D_VIEW_W);
+    g_mask2d = g_mask + (Wide3D() ? g_dx / 8 : 0);
+    if (wide) {
+        g_sky_x -= g_dx;
+        g_sky_w = g_wide_w;
+        g_mask2d = g_mask;
+        x -= g_dx;
+        if (*(const volatile int *)image)
+            g_sky_drawn = 1;
+        if (!logged) {
+            logged = 1;
+            Log("sky drawn %d wide from column %d", g_sky_w, x);
+        }
+    }
+    g_sky_original(x, y, image, flag);
+}
+
+/* The pause screen is the last frame at half brightness: the game copies and restores its 640 columns, the sides are
+ * ours to dim, once, when it takes the copy. */
+__attribute__((used, force_align_arg_pointer))
+static void __cdecl DimSides(void)
+{
+    DDSURFACEDESC d;
+    unsigned short mask = GAME_INT(ADDR_PIXEL_FORMAT) == 0x22B ? 0x3DEF : 0x7BEF;
+    int row, i;
+
+    if (!Wide3D() || !g_own || GAME_INT(ADDR_PAUSE_KEPT))
+        return;
+    memset(&d, 0, sizeof d);
+    d.dwSize = sizeof d;
+    if (FAILED(IDirectDrawSurface_Lock(g_own, NULL, &d, DDLOCK_WAIT, NULL))) {
+        Log("pause: sides not dimmed (surface busy)");
+        return;
+    }
+    for (row = 0; row < VIEW_H; row++) {
+        unsigned short *p = (unsigned short *)((char *)d.lpSurface + row * d.lPitch);
+        for (i = 0; i < g_wide_w; i++)
+            if (i < g_dx || i >= g_dx + 640)
+                p[i] = (p[i] >> 1) & mask;
+    }
+    IDirectDrawSurface_Unlock(g_own, NULL);
+    g_dimmed = 1;
+}
+
+__attribute__((naked)) static void PauseCopyHook(void)
+{
+    __asm__("pushal\n\t"
+            "call %P0\n\t"
+            "popal\n\t"
+            "movl 0x1649CF0, %%eax\n\t"
+            "ret" : : "i"(DimSides));
+}
+
+/* Before the 3D of a frame is rasterized: its base goes to the surface's left edge. The game does not clear the
+ * picture: if neither the sky nor the background colour has covered the sides this frame, they are blanked. */
 __attribute__((used, force_align_arg_pointer))
 static void __cdecl Before3D(void)
 {
@@ -566,6 +648,10 @@ static void __cdecl Before3D(void)
     g_view_x_3d = x - (wide ? g_dx : 0);
     if (!wide)
         return;
+    g_drew3d = 1;
+    g_dimmed = 0;
+    if (g_sky_drawn || g_filled)
+        return;                      /* the sides already have this frame's background */
     pitch = GAME_INT(ADDR_PITCH_3D);
     base = GAME_PTR(unsigned char, ADDR_BASE_3D) + GAME_INT(ADDR_VIEW_Y) * pitch + g_view_x_3d * 2;
     for (row = 0; row < VIEW_H; row++, base += pitch) {
@@ -575,7 +661,6 @@ static void __cdecl Before3D(void)
         for (i = g_dx + 640; i < g_wide_w; i++)
             p[i] = colour;
     }
-    g_drew3d = 1;
     if (!logged) {
         logged = 1;
         Log("first wide 3D frame: pitch %d, view %d wide, mask row %d bytes", pitch, GAME_INT(ADDR_3D_VIEW_W),
@@ -659,6 +744,8 @@ static void __cdecl BeforeFlip(void)
     FillAround();
     Stretch();
     g_drew3d = 0;
+    g_sky_drawn = 0;
+    g_filled = 0;
 }
 
 __attribute__((naked)) static void PresentHook(void)
@@ -1002,10 +1089,61 @@ static int Install3D(void)
             {ADDR_MASK_WINDOWS, 6, {0x83, 0xEC, 0x20, 0x56, 0x8B, 0xF1}, (const void *)MaskWindows, {0}, 0, "3D mask windows", 1, 0},
             {ADDR_3D_BASE, 6, {0x8B, 0x0D, 0x04, 0x9D, 0x64, 0x01}, (const void *)Base3DHook, {0}, 0, "3D drawn from the left edge", 0, 0},
             {ADDR_VIEWPORT, 5, {0xE8, 0x9A, 0x7E, 0x00, 0x00}, (const void *)ViewportHook, {0}, 0, "3D clip and centre", 0, 0},
+            {ADDR_PAUSE_COPY, 5, {0xA1, 0xF0, 0x9C, 0x64, 0x01}, (const void *)PauseCopyHook, {0}, 0, "pause sides dimmed", 0, 0},
         };
         memcpy(rest[0].write, &dwords, 4);
         memcpy(p + n, rest, sizeof rest);
         n += COUNT(rest);
+    }
+    {
+        /* the sky: a trampoline to the game's function, its width and x from ours */
+        static const unsigned char entry[6] = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x34};
+        static const unsigned int at[3] = {ADDR_SKY_WIDTH_1, ADDR_SKY_WIDTH_2, ADDR_SKY_VIEW_X};
+        static const unsigned int was[3] = {ADDR_2D_VIEW_W, ADDR_2D_VIEW_W, ADDR_VIEW_X};
+        const volatile int *now[3] = {&g_sky_w, &g_sky_w, &g_sky_x};
+        unsigned char *c = g_cave + g_cave_used, *start = c;
+
+        memcpy(c, entry, sizeof entry);
+        c = CaveJump(c + sizeof entry, ADDR_SKY_DRAW + sizeof entry);
+        g_cave_used += (int)(c - start);
+        g_sky_original = (SkyFn)(void *)start;
+        p[n].addr = ADDR_SKY_DRAW;
+        p[n].size = 6;
+        memcpy(p[n].expect, entry, sizeof entry);
+        p[n].hook = (const void *)SkyHook;
+        p[n].jump = 1;
+        p[n].what = "sky over the whole width";
+        n++;
+        for (i = 0; i < 3; i++, n++) {
+            p[n].addr = at[i];
+            p[n].size = 5;
+            p[n].expect[0] = 0xA1;
+            memcpy(p[n].expect + 1, &was[i], 4);
+            memcpy(p[n].write, &now[i], 4);
+            p[n].count = 4;
+            p[n].offset = 1;
+        }
+    }
+    {
+        /* the background colour fill: notes that it ran (mov byte [g_filled], 1), then the game's own start */
+        static const unsigned char entry[8] = {0x83, 0xEC, 0x6C, 0xA1, 0x14, 0x74, 0xB4, 0x00};
+        unsigned char *c = g_cave + g_cave_used, *start = c;
+        unsigned int flag = (unsigned int)&g_filled;
+
+        *c++ = 0xC6, *c++ = 0x05;
+        memcpy(c, &flag, 4);
+        c += 4;
+        *c++ = 1;
+        memcpy(c, entry, sizeof entry);
+        c = CaveJump(c + sizeof entry, ADDR_FILL_COLOUR + sizeof entry);
+        g_cave_used += (int)(c - start);
+        p[n].addr = ADDR_FILL_COLOUR;
+        p[n].size = 8;
+        memcpy(p[n].expect, entry, sizeof entry);
+        p[n].hook = start;
+        p[n].jump = 1;
+        p[n].what = "background colour noted";
+        n++;
     }
     FlushInstructionCache(GetCurrentProcess(), g_cave, 4096);
     Log("wide 3D: mask row %d bytes at %08X, %d bytes of code caves", g_stride, mask, g_cave_used);
