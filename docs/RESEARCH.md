@@ -424,14 +424,22 @@ u and v along the edges move by the same prestep, and each span by (first column
 | Stage | Content | State |
 | --- | --- | --- |
 | A | this inventory and design | done |
-| B | capture the fractions (hooks at 434A10, 434C00, 494C60, 494DD0) behind `Subpixel = on\|off` (default off), log counts; no visual change | to do |
-| C1 | x fractions in 0043A180, then 0042D880 (fighters' vertical edges) | to do |
+| B | capture the fractions (434AAA, 494C60), `Subpixel = on\|off` (default off), counts in the log | done, 0.9.0, untested |
+| C1 | x fractions in 0043A180 and 0042D880 (hooks at 43A32F, 42DA2F) | done, 0.9.1, untested |
 | C2 | y fractions with prestep and row counts in the same two | to do |
 | D | meshes and trails: keep the fraction through FUN_004B5370 / 004B78C0, the integer clipper FUN_004B3350 / 004B45A0, then the mask rasterizers (MMX: 004C76C0, 004C7FE0, 004CE050, 004CE4F0; plain: 004B9E90, 004BCC80, 004CB6C0, 004CC9B0) | to do |
 
-Before B: read each filler's setup to the end (which x87 slot holds which vertex, where the row counts come from), and
-log 0x1649CE8 to confirm the MMX mask rasterizers are the ones in use. The interpolation replay re-projects through the
-same functions, so it needs nothing of its own.
+What the setup showed (both fillers, same frame layout): after sorting, the vertices are turned into floats at
+ebp-68h/-70h (x0, y0), -78h/-80h, -38h/-40h, -48h/-50h, the list entry is at ebp-CCh, and all further sub and reciprocal
+work uses y differences only; the integer x are used just for the off-screen flags. Spans take each row's ends with
+`fist` (round to nearest) from the float edges, so the x remainder needs no change in the spans or the texture stepping
+(u and v run from the rounded left end to the rounded right end, as before), and a vertex's own column stays the game's
+(the remainder is under half a pixel). Only x is exact: rows are whole, so the gain is in the edges' slopes between
+vertices. The remainders are matched to a list entry by the vertices' x, so quads filed by FUN_00494DD0 are left as
+they are; the trails (FUN_00434C00) have none.
+
+To verify in the game: the log's "subpixel: N quads noted, M drawn with their remainders, K without" (M should be most
+of N), and that nothing changes but the fighters' edges. The MMX switch 0x1649CE8 has still to be read before stage D.
 
 ### A taller picture (higher internal resolution), not implemented
 

@@ -25,6 +25,7 @@
  * - FrameRate: more frames than the game's 60 steps a second, in fights, by drawing each step's scene again with its
  *   matrices part of the way from the step before. See "interpolation" below.
  * - Menu: the pause menu has a LAST BRONX TWEAKS line with a page of the settings. See "in-game menu" below.
+ * - Subpixel (INI, off by default, in progress): see "subpixel" below.
  *
  * Addresses are of lb.exe (image base 0x400000, no relocations); details in docs/RESEARCH.md.
  */
@@ -38,7 +39,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#define VERSION "0.8.1"
+#define VERSION "0.9.1"
 #define SECTION "LastBronxTweaks"
 #define INI_MAX 32768
 #define GAME_RATE 60                 /* logic steps per second the game is made for */
@@ -170,6 +171,8 @@ static void Log(const char *fmt, ...)
     fclose(f);
 }
 
+static int g_subpixel;                        /* INI Subpixel */
+static unsigned int g_sub_quads, g_sub_shifted, g_sub_missed;   /* for the log */
 static void CheckIni(void);
 static void MeasureBlank(void);
 
@@ -406,6 +409,9 @@ static void __cdecl FrameLimit(void)
     }
     if (frames % GAME_RATE == 0)
         CheckIni();
+    if (g_subpixel && g_turn % 600 == 599)
+        Log("subpixel: %u quads noted, %u drawn with their remainders, %u without", g_sub_quads, g_sub_shifted,
+            g_sub_missed), g_sub_quads = g_sub_shifted = g_sub_missed = 0;
     step = freq / GAME_RATE;
     QueryPerformanceCounter(&t);
     if (!due || t.QuadPart - due > step) {
@@ -956,6 +962,7 @@ static void ReadFov(void)
 
 /* Once a second: a changed INI is read again. */
 static void ReadRate(void);
+static void ReadSubpixel(void);
 
 static void CheckIni(void)
 {
@@ -967,6 +974,7 @@ static void CheckIni(void)
     g_ini_time = now.ftLastWriteTime;
     ReadFov();
     ReadRate();
+    ReadSubpixel();
 }
 
 typedef void (__stdcall *FocalFn)(float fx, float fy);
@@ -2968,6 +2976,192 @@ static void InstallMenu(void)
     Apply(p, 1, "in-game menu");
 }
 
+/* ---- subpixel (in progress; INI Subpixel) ----
+ *
+ * The fighters are in the sorted list: FUN_00434A10 projects each vertex and rounds it to a whole pixel, FUN_00494C60
+ * files quads of them, FUN_00494FB0's fillers draw them. Beside the game's whole numbers the mod keeps what rounding
+ * dropped (-0.5 to 0.5 pixel): per vertex at the projection, and per list entry when a quad is filed. The two 16-bit
+ * fillers turn their vertices into floats before making the edges: the x remainders are added there (rows are still
+ * whole; the vertices' own columns stay the game's, the edges between them move). */
+
+#define PROJECTED     0x161F2C8u  /* the projected vertices, 20 bytes each: view x, y, z, screen x, y */
+#define VERTICES_KEPT 4096
+#define LIST_ENTRIES  0x164CA80u  /* 0x28 bytes each, x and y of four vertices as int16 first */
+#define LIST_NEXT     0x1660304u
+#define LIST_MOST     2000
+
+static float g_vertex_fx[VERTICES_KEPT];
+static struct {
+    short x[4];
+    float fx[4];
+} g_entry_sub[LIST_MOST];
+static long double g_exact_x, g_exact_y;
+static unsigned int g_tramp_listed;
+
+/* In place of the two fistp that store a projected vertex's screen x and y (st0, st1; ecx = the vertex): stores them
+ * as the game does and keeps x's remainder. */
+__attribute__((naked)) static void KeepFraction(void)
+{
+    __asm__("fstpt %0\n\t"
+            "fstpt %1\n\t"
+            "fldt %0\n\t"
+            "fistpl 0xC(%%ecx)\n\t"
+            "fldt %1\n\t"
+            "fistpl 0x10(%%ecx)\n\t"
+            "pushl %%eax\n\t"
+            "pushl %%edx\n\t"
+            "movl %%ecx, %%eax\n\t"
+            "subl $0x161F2C8, %%eax\n\t"
+            "xorl %%edx, %%edx\n\t"
+            "pushl $20\n\t"
+            "divl (%%esp)\n\t"
+            "addl $4, %%esp\n\t"
+            "cmpl $4096, %%eax\n\t"
+            "jae 1f\n\t"
+            "fldt %0\n\t"
+            "fisubl 0xC(%%ecx)\n\t"
+            "fstps %c2(,%%eax,4)\n"
+            "1:\n\t"
+            "popl %%edx\n\t"
+            "popl %%eax\n\t"
+            "ret" : : "m"(g_exact_x), "m"(g_exact_y), "i"(g_vertex_fx));
+}
+
+/* At FUN_00494C60 (quad of vertices ecx, edx and two on the stack): notes their x and remainders by the entry. */
+__attribute__((used, force_align_arg_pointer))
+static void __cdecl Listed(const unsigned int *regs)
+{
+    unsigned int at = (*(const volatile unsigned int *)LIST_NEXT - LIST_ENTRIES) / 0x28;
+    unsigned int v[4];
+    int i;
+
+    if (at >= LIST_MOST)
+        return;
+    v[0] = regs[6], v[1] = regs[5], v[2] = regs[9], v[3] = regs[10];
+    for (i = 0; i < 4; i++) {
+        if (v[i] >= VERTICES_KEPT) {
+            g_entry_sub[at].fx[i] = 0;
+            continue;
+        }
+        g_entry_sub[at].x[i] = *(const volatile short *)(PROJECTED + v[i] * 20 + 0xC);
+        g_entry_sub[at].fx[i] = g_vertex_fx[v[i]];
+    }
+    g_sub_quads++;
+}
+
+__attribute__((naked)) static void ListedHook(void)
+{
+    __asm__("pushal\n\t"
+            "pushl %%esp\n\t"
+            "call %P0\n\t"
+            "addl $4, %%esp\n\t"
+            "popal\n\t"
+            "jmp *%1" : : "i"(Listed), "m"(g_tramp_listed));
+}
+
+/* In a filler (ebp = its frame), its vertices just turned into floats: x0..x3 at ebp-68h, -78h, -38h, -48h and
+ * y0..y3 at -70h, -80h, -40h, -50h; the list entry at ebp-CCh. Each is given its x remainder, if the entry is the one
+ * the remainders were noted for. */
+__attribute__((used, force_align_arg_pointer))
+static void __cdecl Shift(unsigned char *frame)
+{
+    static const int fx[4] = {-0x68, -0x78, -0x38, -0x48}, fy[4] = {-0x70, -0x80, -0x40, -0x50};
+    const short *entry = *(const short *const *)(frame - 0xCC);
+    unsigned int at = ((unsigned int)entry - LIST_ENTRIES) / 0x28;
+    int k, j;
+
+    if (!g_subpixel)
+        return;
+    if (at >= LIST_MOST || ((unsigned int)entry - LIST_ENTRIES) % 0x28) {
+        g_sub_missed++;
+        return;
+    }
+    for (j = 0; j < 4; j++)
+        if (g_entry_sub[at].x[j] != entry[2 * j]) {      /* another quad's (an effect's, filed by 494DD0) */
+            g_sub_missed++;
+            return;
+        }
+    for (k = 0; k < 4; k++) {
+        float *x = (float *)(frame + fx[k]);
+        float y = *(const float *)(frame + fy[k]);
+        for (j = 0; j < 4; j++)
+            if ((float)entry[2 * j] == *x && (float)entry[2 * j + 1] == y) {
+                float f = g_entry_sub[at].fx[j];
+                *x += f > 0.49f ? 0.49f : f < -0.49f ? -0.49f : f;
+                break;
+            }
+    }
+    g_sub_shifted++;
+}
+
+/* In place of "xor esi, esi; mov eax, [ebp-0D0h]" after the fillers' conversions. */
+__attribute__((naked)) static void ShiftHook(void)
+{
+    __asm__("pushal\n\t"
+            "pushl %%ebp\n\t"
+            "call %P0\n\t"
+            "addl $4, %%esp\n\t"
+            "popal\n\t"
+            "xorl %%esi, %%esi\n\t"
+            "movl -0xD0(%%ebp), %%eax\n\t"
+            "ret" : : "i"(Shift));
+}
+
+static void InstallSubpixel(void)
+{
+    static const unsigned char listed[7] = {0x56, 0x8B, 0x35, 0x60, 0xCA, 0x64, 0x01};
+    static const unsigned char store[6] = {0xDB, 0x59, 0x0C, 0xDB, 0x59, 0x10};
+    static const unsigned char loaded[8] = {0x33, 0xF6, 0x8B, 0x85, 0x30, 0xFF, 0xFF, 0xFF};
+    static const unsigned int fillers[2] = {0x43A32F, 0x42DA2F};
+    Patch p[4];
+    int i;
+    unsigned char *c, *start;
+
+    if (!Cave()) {
+        Log("subpixel: no memory");
+        return;
+    }
+    memset(p, 0, sizeof p);
+    p[0].addr = 0x434AAA;
+    p[0].size = 6;
+    memcpy(p[0].expect, store, 6);
+    p[0].hook = (const void *)KeepFraction;
+    p[0].what = "vertex remainders kept";
+    c = start = g_cave + g_cave_used;
+    memcpy(c, listed, sizeof listed);
+    c = CaveJump(c + sizeof listed, 0x494C60 + sizeof listed);
+    g_cave_used += (int)(c - start);
+    g_tramp_listed = (unsigned int)start;
+    p[1].addr = 0x494C60;
+    p[1].size = 7;
+    memcpy(p[1].expect, listed, sizeof listed);
+    p[1].hook = (const void *)ListedHook;
+    p[1].jump = 1;
+    p[1].what = "quads' remainders kept";
+    for (i = 0; i < 2; i++) {
+        p[2 + i].addr = fillers[i];
+        p[2 + i].size = 8;
+        memcpy(p[2 + i].expect, loaded, sizeof loaded);
+        p[2 + i].hook = (const void *)ShiftHook;
+        p[2 + i].what = i ? "flat filler's edges" : "textured filler's edges";
+    }
+    FlushInstructionCache(GetCurrentProcess(), g_cave, 4096);
+    Apply(p, 4, "subpixel");
+}
+
+static void ReadSubpixel(void)
+{
+    static int said = -1;
+    char text[8];
+
+    GetPrivateProfileStringA(SECTION, "Subpixel", "off", text, sizeof text, g_inipath);
+    g_subpixel = !lstrcmpiA(text, "on");
+    if (g_subpixel != said) {
+        said = g_subpixel;
+        Log("subpixel %s", g_subpixel ? "on" : "off");
+    }
+}
+
 static void Install(void)
 {
     const Patch timing[] = {
@@ -3039,6 +3233,7 @@ static void Install(void)
     InstallFov();
     InstallInterpolation();
     InstallMenu();
+    InstallSubpixel();
     CheckIni();
 }
 
