@@ -83,18 +83,95 @@ FUN_00433870(x0, y0, x1, y1, cx, cy, ...) sets the clip rectangle and projection
 0x59B1EC, halved in the 320 modes): centre at 0xB479D0/0xB479D4, read by the clippers at 0x4B2xxx-0x4B7xxx. It has 14
 callers; FUN_004040B0 (40 callers) sets 640x480 with centre x 320 or 448.
 
-## Wide screen plan (T1), not implemented
+## Wide screen (T1)
 
-Hor+ is feasible in principle: keep the focal length, make the buffer wider (480 rows, for example 1708x480 for
-32:9, 854x480 for 16:9), move the projection centre and clip rectangle, and centre the 2D.
+### Display modes under Wine
 
-1. Test first that the display layer accepts a wide mode (SetDisplayMode 854x480x16 under Proton; fall back to
-   dgVoodoo2 or a DirectDraw wrapper if not). This is the main unknown.
-2. Width: 0x59B1B8 writers (FUN_0041B760, 0041C630, 0041C900, 0041CBA0, 0041DA20, 0041DCD0) and the view width
-   (FUN_0041C510 and the copies of its code).
-3. 3D: patch FUN_00433870 to add (W-640)/2 to cx and to widen full-screen clip rectangles to W.
-4. 2D (HUD, menus, backgrounds): offset by (W-640)/2; the drawing functions around 0x487000-0x48F600 and the tile
-   compositing in FUN_004896D0 assume 640.
-5. Check object culling and the polygon list sizes with the wider view.
+The 0.1.1 log on a 3840x1080 screen listed, each in 8, 16 and 32 bit: 320x200 320x240 640x350 640x400 640x480 720x400
+720x480 768x480 800x500 800x600 864x486 928x580 960x540 960x600 1024x576 1024x768 1152x720 1152x864 1280x720
+1280x800 1280x960 1280x1024 1368x768 1400x1050 1440x900 1440x960 1440x1080 1600x900 1680x1050 1920x800 1920x1080
+2560x1080 3840x1080. Wine scales the mode to the screen keeping its shape.
 
-Staying at 480 rows avoids enlarging the row table; higher resolutions would need it moved.
+### Stage 1 (mod 0.2.x): wide mode, picture centred
+
+For 16:9 and wider shapes the mode is 864x486, for 16:10 768x480; for 4:3 nothing is patched. The game keeps
+believing it is 640x480, its own primary and back buffer are just bigger, so no extra surface or stretching is
+needed. 320x240 modes are left as they are.
+
+| Address | Patched to |
+| --- | --- |
+| 0x41B7A2, 0x41B963 (32 bytes: SetDisplayMode with its arguments) | call SetMode (the wide mode, else the game's) |
+| 0x41B8BA, 0x41BA7B (`mov eax,1` after the surfaces) | hook GetDC on both surfaces, blank the buffers |
+| 0x41BEFA (`mov eax,1` after Lock) | move lpSurface to the centred 640x480 |
+| 0x41BAA0 (FUN_0041BAA0, Flip) | paint around the picture first |
+| 0x403899, 0x4039BD (MoveWindow of the AVI window) | move the movie with the picture |
+
+GetDC is hooked in the surface vtable so that GDI text and boxes (back buffer and primary) get the same viewport
+origin. Every pixel drawn through the locked pointer (3D, 2D, the pause screen copy) follows, since both base
+pointers (0x1615E58, 0x1649CF0) come from the Lock and use the surface's pitch.
+
+0.2.0 crashed at start: two patches of a group were in the same page (0x474474 and 0x4745E9) and the protection was
+put back after each write, so the next write faulted. Since 0.2.1 a whole group is made writable first and restored
+afterwards. A vectored exception handler writes the first faults to the log.
+
+Stage 1 changes nothing on screen besides the marker: Wine already scales 640x480 to the screen keeping its shape,
+so the game was pillarboxed before. A 16:9 mode is still pillarboxed on a 32:9 screen.
+
+After the menus the test install switched to 640x480x8, where 0.2.1 painted the area around the picture with colour 0
+even with MarkWideArea, so the marker was missing; 0.2.2 takes the darkest or bluest entry of the game's palette.
+
+Seen once in 0.2.1 right after the switch to 8-bit, handled and the game went on: an access violation inside
+krnl386.exe16 (`__wine_emulate_instruction` reading 0x360), during the game's DefWindowProc. It is Wine's handler
+faulting while looking at an earlier exception at EIP 0x360, which the log did not see; 0.2.2's handler runs first.
+Cause unknown.
+
+Not covered: the edit boxes of the network screens (child windows created by FUN_004779xx) are not moved.
+
+### The renderer is wired for 640 columns
+
+The 3D rasterizers draw front to back through a **1 bit per pixel coverage mask** at 0xC4DCF0 (0x2580 dwords =
+640 x 480 bits, 80 bytes per row); the 2D background is then drawn where the mask is still clear. A wider picture
+needs the mask moved to a bigger buffer and its row size changed everywhere.
+
+| Item | Where |
+| --- | --- |
+| mask row size 0x50, packed with the pitch (`shl eax,16; or eax,0x50`) | 4BAC5D, 4BB3A6, 4BD63B, 4C7948, 4C7A7E, 4C81AB, 4CBE07, 4CCEF8, 4CE1EC, 4CE60D (10 sites) |
+| `add eax,0x50` row steps | 4BF722-4C3483, 4C8A1E-4C9E51, 4CD866-4CDCBF, 4CE9C3-4CED2A (about 26) |
+| `mov edx,0x50` | 4C34D1, 4C35EF, 4C9E91, 4C9EEF |
+| mask set-up and clear | 4C7610-4C768x (rows 0x1E0, step 0x50), 4C7690 (0x2580 dwords), 475B70 |
+| mask base `lea/[..+0xC4DCF0]` | about 16 references: 475B7F, 475C1E, 489078, 489124, 489460, 4894D8, 4BAC4E, 4BB397, 4BD620, 4C7668, 4C7933, 4CBDF8, 4CCEE9, 4CE1DD, 4CE5FE, and the clear routines |
+| 2D compositing for 640 (tiles of 8 px, 80 per row) | 488F70, 489AE0, 489D60 (19 KB of unrolled code), 4896D0, 475E20 |
+| 2D images, clipped to the view width | 488A50 |
+| GDI text and boxes | back buffer 471000, 41BCB0; primary 486E10, 486E50, 487430, 488070 |
+
+`add eax,0x50` is a signed 8-bit immediate: it covers widths up to 1016 px (854 for 16:9 fits, 1708 for 32:9 does
+not and needs the instructions moved to code caves). The list comes from pattern searches and is **not yet proven
+complete**; shift/lea forms of "row * 80" still have to be audited.
+
+2D and 3D use separate base pointers, which helps: the 2D code takes the locked surface pointer (copied to
+0x1615E58), the 3D code takes 0x1649CF0. Shifting only the former by (W-640)/2 centres most of the 2D.
+
+### Open question before widening the 3D
+
+The main loop draws the sorted 3D list with the mask rasterizers (FUN_0043B8E0 / 0043B8F0) only when the mode is
+16-bit (0x4AE3D6); the 8-bit branch (0x4AE462) calls only FUN_004896D0 and FUN_00494FB0. Which routines draw the
+fighters and the stage in 8-bit is not established. It decides what stage 2 has to patch for each mode.
+
+### Reaching the full screen width (32:9)
+
+No 32:9 mode with 480 rows is offered, so the screen mode and the game's buffer have to be separated:
+
+- set the desktop mode (3840x1080) and give the game an offscreen surface of about 1707x480 as its back buffer
+  (0x158EA50), stretched to the primary's back buffer (x2.25 both ways) before the Flip;
+- GDI drawing on the primary and the movie window are then scaled, not just moved;
+- the mask rows become 216 bytes, which does not fit the imm8 of `add eax,0x50` / `or eax,0x50`: those instructions
+  move to code caves. Doing that from the start serves 16:9 too.
+
+### Plan for the next stages
+
+2. Settle the 8-bit drawing path.
+3. Offscreen presentation (4:3 picture first, so it can be checked on its own).
+4. Mask relocated, row size W/8 rounded up to 4; view width 0x5BF4E0 / 0xB47424 = W; 3D base at the left edge;
+   projection centre and clip rectangle (FUN_00433870) shifted; the 2D composition through the mask (FUN_00488F70)
+   offset by (W-640)/2.
+5. 2D compositing that assumes 640 columns, screen by screen; object culling; polygon list sizes.

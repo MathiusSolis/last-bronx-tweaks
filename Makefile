@@ -3,7 +3,7 @@ CC      = i686-w64-mingw32-gcc
 # the game calls in with a 4-byte aligned stack
 CFLAGS  = -O2 -Wall -Wextra -mincoming-stack-boundary=2
 LDFLAGS = -shared -s -static-libgcc
-LIBS    = -lwinmm
+LIBS    = -lwinmm -lgdi32
 # the optimized code as GCC sees it, overwritten by each build (ignored by git)
 DUMP    = build/lastbronxtweaks.optimized
 
