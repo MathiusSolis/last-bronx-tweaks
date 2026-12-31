@@ -10,8 +10,10 @@
  * - With the FPS display on and 35 fps or more, a second limiter drops turns of the loop that come less than 17 ms
  *   apart, which would halve the speed; it is skipped.
  *
- * Wide screen (INI Aspect), first part: presentation. The game does not draw a wider view yet; its 4:3 picture is in
- * the middle of a wider one.
+ * Wide screen (INI Aspect):
+ * - Wide3D = on (default): the 3D picture is drawn over the whole width; the 2D (HUD, menus) stays 4:3 in the middle.
+ *   The game's rasterizer keeps a coverage mask of 1 bit per pixel, 80 bytes a row: it is moved to a bigger one of
+ *   ours and the row size changed wherever it is used. See "wide 3D" below.
  * - The game is held to its 640x480 16-bit mode: the 320x240 and 8-bit modes (F4, options) are not used.
  * - Presentation = buffer (default): the screen keeps the desktop's size; the game gets our own W x 480 surface as its
  *   back buffer (W from the screen's shape), stretched to the screen before each Flip.
@@ -30,7 +32,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#define VERSION "0.3.0"
+#define VERSION "0.4.0"
 #define GAME_RATE 60                 /* logic steps per second the game is made for */
 
 #define ADDR_LOOP_CHECK 0x4AE1B3u    /* main loop, after the messages: cmp [1649D14h], ebp */
@@ -60,6 +62,28 @@
 #define ADDR_DROP_PRIMARY    0x41BAF0u   /* releases the primary surface (before a movie): mov eax, [158EA48h] */
 #define ADDR_MOVIE_ID   0x2129320u   /* MCI device of the AVI being played */
 
+/* wide 3D */
+#define ADDR_3D_BASE         0x4AE3FEu   /* main loop, 16-bit drawing: mov ecx, [1649D04h] (view's x for the 3D) */
+#define ADDR_VIEWPORT        0x433A21u   /* end of FUN_00433870 (clip rectangle and centre): call 43B8C0h */
+#define ADDR_MASK_WINDOWS    0x475B70u   /* fills the mask and opens rectangles in it (ecx = list) */
+#define ADDR_CLEAR_COUNT     0x4C769Bu   /* mov ecx, 2580h: the dwords of the mask cleared each frame */
+#define ADDR_2D_MASK_1       0x489078u   /* FUN_00488F70, 2D drawn through the mask: mov [ebp-0Ch], offset mask */
+#define ADDR_2D_MASK_2       0x489460u
+#define ADDR_GAME_MASK       0xC4DCF0u
+#define ADDR_VIEW_X          0x1649D04u
+#define ADDR_VIEW_Y          0x1649D08u
+#define ADDR_BASE_3D         0x1649CF0u  /* where the 3D is drawn, and its pitch */
+#define ADDR_PITCH_3D        0x1649CF4u
+#define ADDR_2D_VIEW_W       0xB47424u   /* view size: the 2D code clips to these */
+#define ADDR_2D_VIEW_H       0xB47428u
+#define ADDR_3D_VIEW_W       0x5BF4E0u   /* view width the 3D clippers and rasterizers use */
+#define ADDR_MODE_INDEX      0x59B1FCu
+#define ADDR_CLIP_X0         0x15A23ACu
+#define ADDR_CLIP_X1         0x59FEB8u
+#define ADDR_CENTRE_X        0xB479D0u
+#define ADDR_CENTRE_XF       0x59FEC0u
+#define VIEW_H               480         /* rows of the game's picture */
+
 #define ADDR_MODE_W     0x59B1B8u    /* the mode the game asks for */
 #define ADDR_MODE_H     0x59B1BCu
 #define ADDR_MODE_BPP   0x59B1B4u
@@ -77,7 +101,15 @@ static int g_frame_w, g_frame_h;     /* size of the surface the game draws into 
 static int g_dx, g_dy;               /* where the game's 640x480 sits in it */
 static int g_present;                /* the screen is in our mode: our surface is to be used */
 static IDirectDrawSurface *g_own, *g_real;   /* our back buffer, and the flip chain's it stands in for */
-static RECT g_dest;                  /* where our surface goes on the screen */
+static RECT g_src, g_dest;           /* the part of our surface shown, and where on the screen */
+static int g_live;                   /* the game's surfaces exist: they may be drawn on */
+static int g_visible_w;              /* columns of our surface that have the screen's shape */
+static int g_wide3d;                 /* the 3D rasterizer is patched */
+static int g_stride;                 /* bytes of a row of our coverage mask */
+static unsigned char *g_mask;
+static unsigned char *g_mask2d;      /* where FUN_00488F70 starts in it */
+static int g_drew3d;                 /* this frame's sides belong to the 3D */
+static int g_view_x_3d;              /* the view x the 3D base is made with */
 static int g_mark;                   /* INI MarkWideArea: paint the unused area blue */
 
 static void Log(const char *fmt, ...)
@@ -211,6 +243,10 @@ static LONG WINAPI CrashReport(EXCEPTION_POINTERS *e)
 typedef HRESULT (WINAPI *GetDCFn)(IDirectDrawSurface *, HDC *);
 static struct { IDirectDrawSurfaceVtbl *vtbl; GetDCFn real; } g_dc[2];
 
+/* A column or row of our surface, on the screen. */
+static int ScreenX(int x) { return g_dest.left + MulDiv(x - g_src.left, g_dest.right - g_dest.left, g_visible_w); }
+static int ScreenSize(int n) { return MulDiv(n, g_dest.right - g_dest.left, g_visible_w); }
+
 /* GDI text and boxes on the back buffer and on the screen go where the game's picture is. */
 __attribute__((force_align_arg_pointer))
 static HRESULT WINAPI GetDCHook(IDirectDrawSurface *surface, HDC *dc)
@@ -224,11 +260,10 @@ static HRESULT WINAPI GetDCHook(IDirectDrawSurface *surface, HDC *dc)
     primary = surface == GAME_PTR(IDirectDrawSurface, ADDR_PRIMARY);
     if (primary && g_own) {
         /* the screen itself: the game's 640x480 coordinates are scaled onto its place in the stretched picture */
-        int w = g_dest.right - g_dest.left, h = g_dest.bottom - g_dest.top;
         SetMapMode(*dc, MM_ANISOTROPIC);
-        SetWindowExtEx(*dc, 640, 480, NULL);
-        SetViewportExtEx(*dc, MulDiv(640, w, g_frame_w), MulDiv(480, h, g_frame_h), NULL);
-        SetViewportOrgEx(*dc, g_dest.left + MulDiv(g_dx, w, g_frame_w), g_dest.top, NULL);
+        SetWindowExtEx(*dc, 640, VIEW_H, NULL);
+        SetViewportExtEx(*dc, ScreenSize(640), ScreenSize(VIEW_H), NULL);
+        SetViewportOrgEx(*dc, ScreenX(g_dx), g_dest.top, NULL);
     } else {
         int game = primary || surface == GAME_PTR(IDirectDrawSurface, ADDR_BACK);
         SetMapMode(*dc, MM_TEXT);
@@ -310,7 +345,7 @@ static void FillAround(void)
     IDirectDrawSurface *back = GAME_PTR(IDirectDrawSurface, ADDR_BACK);
     DWORD colour;
 
-    if (!back || (!g_dx && !g_dy))
+    if (!g_live || !back || !GAME_PTR(IDirectDrawSurface, ADDR_PRIMARY) || (!g_dx && !g_dy))
         return;
     if (GAME_INT(ADDR_MODE_BPP) == 8)
         colour = PaletteColour(g_mark);
@@ -318,6 +353,8 @@ static void FillAround(void)
         colour = g_mark ? 0x001F : 0;
     Fill(back, 0, 0, g_frame_w, g_dy, colour);
     Fill(back, 0, g_dy + 480, g_frame_w, g_frame_h, colour);
+    if (g_drew3d)
+        return;
     Fill(back, 0, g_dy, g_dx, g_dy + 480, colour);
     Fill(back, g_dx + 640, g_dy, g_frame_w, g_dy + 480, colour);
 }
@@ -326,6 +363,7 @@ static void FillAround(void)
 __attribute__((used, force_align_arg_pointer))
 static void __cdecl ReleaseOwn(void)
 {
+    g_live = 0;                      /* the callers are about to release the game's surfaces */
     if (!g_own)
         return;
     if (GAME_PTR(IDirectDrawSurface, ADDR_BACK) == g_own)
@@ -363,18 +401,20 @@ static void CreateOwn(void)
     g_real = GAME_PTR(IDirectDrawSurface, ADDR_BACK);
     *(IDirectDrawSurface *volatile *)ADDR_BACK = g_own;
 
-    /* as large as fits the screen with its shape kept; a few pixels of difference fill it */
-    w = MulDiv(g_screen_h, g_wide_w, g_wide_h);
+    /* the columns with the screen's shape, as large as they fit it; a few pixels of difference fill it */
+    w = MulDiv(g_screen_h, g_visible_w, g_wide_h);
     h = g_screen_h;
     if (w > g_screen_w + g_screen_w / 100) {
         w = g_screen_w;
-        h = MulDiv(g_screen_w, g_wide_h, g_wide_w);
+        h = MulDiv(g_screen_w, g_wide_h, g_visible_w);
     } else if (w > g_screen_w - g_screen_w / 100) {
         w = g_screen_w;
     }
+    SetRect(&g_src, (g_wide_w - g_visible_w) / 2, 0, (g_wide_w - g_visible_w) / 2 + g_visible_w, g_wide_h);
     SetRect(&g_dest, (g_screen_w - w) / 2, (g_screen_h - h) / 2, (g_screen_w - w) / 2 + w,
             (g_screen_h - h) / 2 + h);
-    Log("own %dx%d surface, shown at %ld,%ld %dx%d", g_wide_w, g_wide_h, g_dest.left, g_dest.top, w, h);
+    Log("own %dx%d surface, columns %ld to %ld shown at %ld,%ld %dx%d", g_wide_w, g_wide_h, g_src.left, g_src.right,
+        g_dest.left, g_dest.top, w, h);
 }
 
 /* Our surface stretched onto the flip chain's back buffer, which the game then flips. */
@@ -383,13 +423,14 @@ static void Stretch(void)
     static int failures;
     HRESULT hr;
 
-    if (!g_own || GAME_PTR(IDirectDrawSurface, ADDR_BACK) != g_own)
+    if (!g_live || !g_own || !GAME_PTR(IDirectDrawSurface, ADDR_PRIMARY) ||
+        GAME_PTR(IDirectDrawSurface, ADDR_BACK) != g_own)
         return;
     Fill(g_real, 0, 0, g_screen_w, g_dest.top, 0);
     Fill(g_real, 0, g_dest.bottom, g_screen_w, g_screen_h, 0);
     Fill(g_real, 0, g_dest.top, g_dest.left, g_dest.bottom, 0);
     Fill(g_real, g_dest.right, g_dest.top, g_screen_w, g_dest.bottom, 0);
-    hr = IDirectDrawSurface_Blt(g_real, &g_dest, g_own, NULL, DDBLT_WAIT, NULL);
+    hr = IDirectDrawSurface_Blt(g_real, &g_dest, g_own, &g_src, DDBLT_WAIT, NULL);
     if (FAILED(hr) && failures < 5) {
         failures++;
         Log("stretching to the screen failed (%08lX)", hr);
@@ -437,6 +478,7 @@ static int __cdecl SurfacesReady(void)
     int i;
 
     Log("surfaces ready");
+    g_live = 1;
     HookGetDC(GAME_PTR(IDirectDrawSurface, ADDR_BACK));
     HookGetDC(primary);
     if (g_present)
@@ -452,6 +494,136 @@ static int __cdecl SurfacesReady(void)
     return 1;
 }
 
+/* ---- wide 3D ---- */
+
+/* Whether the 3D is to fill our surface: the full 640x480 view (the screen size option can shrink it). */
+static int Wide3D(void)
+{
+    return g_wide3d && g_present && GAME_INT(ADDR_MODE_INDEX) == 0 && GAME_INT(ADDR_2D_VIEW_W) == 640 &&
+           GAME_INT(ADDR_2D_VIEW_H) == VIEW_H;
+}
+
+/* The 3D's view width, and where the 2D that is drawn through the mask starts in it: the 3D's columns start at our
+ * surface's left edge, the 2D's in the middle. g_dx is a multiple of 32, so that is a whole dword. */
+static void SetView3D(void)
+{
+    static int said = -1;
+    int wide = Wide3D();
+
+    if (!g_wide3d)
+        return;
+    *(volatile int *)ADDR_3D_VIEW_W = wide ? g_wide_w : GAME_INT(ADDR_2D_VIEW_W);
+    g_mask2d = g_mask + (wide ? g_dx / 8 : 0);
+    if (wide != said) {
+        said = wide;
+        Log("3D view %d wide", GAME_INT(ADDR_3D_VIEW_W));
+    }
+}
+
+/* The game has just set a clip rectangle and projection centre for a 640 wide view: move them to the middle of the
+ * wide one, and a rectangle that reached an edge to that edge. */
+__attribute__((used, force_align_arg_pointer))
+static void __cdecl AfterViewport(void)
+{
+    static int logged;
+    int x0, x1, cx;
+
+    SetView3D();
+    if (!Wide3D())
+        return;
+    x0 = GAME_INT(ADDR_CLIP_X0);
+    x1 = GAME_INT(ADDR_CLIP_X1);
+    cx = GAME_INT(ADDR_CENTRE_X);
+    if (logged < 8) {
+        logged++;
+        Log("viewport x %d to %d, centre %d", x0, x1, cx);
+    }
+    *(volatile int *)ADDR_CLIP_X0 = x0 <= 0 ? 0 : x0 + g_dx;
+    *(volatile int *)ADDR_CLIP_X1 = x1 >= 640 ? g_wide_w : x1 + g_dx;
+    *(volatile int *)ADDR_CENTRE_X = cx + g_dx;
+    *(volatile float *)ADDR_CENTRE_XF = (float)(cx + g_dx);
+}
+
+__attribute__((naked)) static void ViewportHook(void)
+{
+    __asm__("pushal\n\t"
+            "call %P0\n\t"
+            "popal\n\t"
+            "pushl $0x43B8C0\n\t"
+            "ret" : : "i"(AfterViewport));
+}
+
+/* Before the 3D of a frame is rasterized: its base goes to the surface's left edge, and the sides are blanked (the
+ * game does not clear the picture, and the 3D need not cover all of it). */
+__attribute__((used, force_align_arg_pointer))
+static void __cdecl Before3D(void)
+{
+    static int logged;
+    int x = GAME_INT(ADDR_VIEW_X), pitch, row, i, wide = Wide3D();
+    unsigned short colour = g_mark ? 0x001F : 0, *p;
+    unsigned char *base;
+
+    g_view_x_3d = x - (wide ? g_dx : 0);
+    if (!wide)
+        return;
+    pitch = GAME_INT(ADDR_PITCH_3D);
+    base = GAME_PTR(unsigned char, ADDR_BASE_3D) + GAME_INT(ADDR_VIEW_Y) * pitch + g_view_x_3d * 2;
+    for (row = 0; row < VIEW_H; row++, base += pitch) {
+        p = (unsigned short *)base;
+        for (i = 0; i < g_dx; i++)
+            p[i] = colour;
+        for (i = g_dx + 640; i < g_wide_w; i++)
+            p[i] = colour;
+    }
+    g_drew3d = 1;
+    if (!logged) {
+        logged = 1;
+        Log("first wide 3D frame: pitch %d, view %d wide, mask row %d bytes", pitch, GAME_INT(ADDR_3D_VIEW_W),
+            g_stride);
+    }
+}
+
+__attribute__((naked)) static void Base3DHook(void)
+{
+    __asm__("pushal\n\t"
+            "call %P0\n\t"
+            "popal\n\t"
+            "movl %1, %%ecx\n\t"
+            "ret" : : "i"(Before3D), "m"(g_view_x_3d));
+}
+
+/* In place of the game's FUN_00475B70: sets the whole mask (nothing is drawn there) and clears the rectangles of the
+ * list (x0, y0, x1, y1 in the 640 wide view; a negative x0 ends it), where the 3D may then draw. */
+__attribute__((fastcall, force_align_arg_pointer))
+static void MaskWindows(const int *r)
+{
+    int wide = Wide3D();
+
+    memset(g_mask, 0xFF, (size_t)g_stride * VIEW_H);
+    for (; r[0] >= 0; r += 4) {
+        int x0 = r[0], x1 = r[2], y;
+        if (wide) {
+            x0 = x0 <= 0 ? 0 : x0 + g_dx;
+            x1 = x1 >= 639 ? g_wide_w : x1 + g_dx;
+        }
+        if (x1 > g_stride * 8)
+            x1 = g_stride * 8;
+        for (y = r[1] < 0 ? 0 : r[1]; y < r[3] && y < VIEW_H; y++) {
+            unsigned int *row = (unsigned int *)(g_mask + y * g_stride);
+            int x = x0;
+            while (x < x1) {
+                if (!(x & 31) && x + 32 <= x1) {
+                    row[x >> 5] = 0;
+                    x += 32;
+                } else {
+                    row[x >> 5] &= ~(1u << (x & 31));
+                    x++;
+                }
+            }
+        }
+    }
+}
+
 /* The game draws through this pointer: 3D, 2D and the pause screen's copy all start at the game's 640x480. */
 __attribute__((used, force_align_arg_pointer))
 static int __cdecl Locked(DDSURFACEDESC *d)
@@ -462,6 +634,7 @@ static int __cdecl Locked(DDSURFACEDESC *d)
         logged = 1;
         Log("first lock: %lux%lu, pitch %ld, picture at %d,%d", d->dwWidth, d->dwHeight, d->lPitch, g_dx, g_dy);
     }
+    SetView3D();
     d->lpSurface = (char *)d->lpSurface + g_dy * d->lPitch + g_dx * (GAME_INT(ADDR_MODE_BPP) / 8);
     return 1;
 }
@@ -485,14 +658,21 @@ static void __cdecl BeforeFlip(void)
     }
     FillAround();
     Stretch();
+    g_drew3d = 0;
 }
 
 __attribute__((naked)) static void PresentHook(void)
 {
+    /* eax other than 0 makes the game return without its Flip: it must when there is no primary surface */
     __asm__("pushal\n\t"
             "call %P0\n\t"
             "popal\n\t"
+            "cmpl $0, 0x158EA48\n\t"
+            "je 1f\n\t"
             "movl 0x158EA60, %%eax\n\t"
+            "ret\n"
+            "1:\n\t"
+            "movl $1, %%eax\n\t"
             "ret" : : "i"(BeforeFlip));
 }
 
@@ -554,14 +734,12 @@ static void ScaleMovie(int w, int frame_w)
 __attribute__((force_align_arg_pointer))
 static BOOL WINAPI MovieMove(HWND window, int x, int y, int w, int h, BOOL repaint)
 {
-    int dw = g_dest.right - g_dest.left;
     BOOL ok;
 
     if (!g_present)                  /* our surface may be released already: the screen is what counts */
         return MoveWindow(window, x + g_dx, y + g_dy, w, h, repaint);
-    ok = MoveWindow(window, g_dest.left + MulDiv(x + g_dx, dw, g_frame_w), g_dest.top + MulDiv(y, dw, g_frame_w),
-                    MulDiv(w, dw, g_frame_w), MulDiv(h, dw, g_frame_w), repaint);
-    ScaleMovie(dw, g_frame_w);
+    ok = MoveWindow(window, ScreenX(x + g_dx), g_dest.top + ScreenSize(y), ScreenSize(w), ScreenSize(h), repaint);
+    ScaleMovie(g_dest.right - g_dest.left, g_visible_w);
     return ok;
 }
 
@@ -587,11 +765,16 @@ static void ReadAspect(void)
     g_screen_w = GetSystemMetrics(SM_CXSCREEN);
     g_screen_h = GetSystemMetrics(SM_CYSCREEN);
     if (shape >= 1.5f && g_buffered && g_screen_w >= 640 && g_screen_h >= 480) {
-        g_wide_w = ((int)(480.0f * shape / 8.0f + 0.5f)) * 8;
-        if (g_wide_w > 1920)
-            g_wide_w = 1920;
-        g_wide_h = 480;
-        Log("shape %.3f: wide screen, %dx%d picture on a %dx%d screen", shape, g_wide_w, g_wide_h, g_screen_w,
+        /* the screen's shape in 480 rows; our surface is that or a little more, its sides 32k columns from the
+         * game's 640 so that the mask of the 3D starts on whole dwords */
+        g_visible_w = ((int)(VIEW_H * shape / 2.0f + 0.5f)) * 2;
+        if (g_visible_w < 640)
+            g_visible_w = 640;
+        if (g_visible_w > 1920)
+            g_visible_w = 1920;
+        g_wide_w = 640 + (g_visible_w - 640 + 63) / 64 * 64;
+        g_wide_h = VIEW_H;
+        Log("shape %.3f: wide screen, %dx%d picture on a %dx%d screen", shape, g_visible_w, g_wide_h, g_screen_w,
             g_screen_h);
     } else if (shape >= 1.5f) {
         g_buffered = 0;
@@ -604,29 +787,35 @@ static void ReadAspect(void)
 }
 
 /* Each patch: the bytes expected there ("size" of them). If "hook" is set they become a call to it, padded with
- * nops; otherwise "write" replaces the first "count" of them. */
+ * nops (a jmp with "jump"); otherwise "write" replaces "count" of them from "offset". */
 typedef struct {
     unsigned int addr;
     int size;
     unsigned char expect[32];
     const void *hook;
-    unsigned char write[3];
+    unsigned char write[8];
     int count;
     const char *what;
+    int jump;                        /* the hook is jumped to, not called */
+    int offset;                      /* where "write" goes in the bytes */
 } Patch;
+
+#define COUNT(a) ((int)(sizeof(a) / sizeof((a)[0])))
 
 /* All of a group or nothing: each change needs the others of its group. Patches of one group share pages, so all of
  * them are made writable before the first write, and the protections are put back afterwards, in reverse order. */
 static int Apply(const Patch *patches, int n, const char *group)
 {
-    DWORD old[16], unused;
+    DWORD old[128], unused;
     int i, j;
 
     Log("%s: checking %d places", group, n);
+    if (n > COUNT(old))
+        return 0;
     for (i = 0; i < n; i++)
         if (memcmp((const void *)patches[i].addr, patches[i].expect, patches[i].size)) {
             Log("%s: unexpected code at %06X (%s): not the supported lb.exe, nothing patched", group,
-                patches[i].addr, patches[i].what);
+                patches[i].addr, patches[i].what ? patches[i].what : "3D");
             return 0;
         }
     for (i = 0; i < n; i++)
@@ -639,14 +828,15 @@ static int Apply(const Patch *patches, int n, const char *group)
         }
     for (i = 0; i < n; i++) {
         unsigned char *at = (unsigned char *)patches[i].addr;
-        Log("patching %06X: %s", patches[i].addr, patches[i].what);
+        if (patches[i].what)
+            Log("patching %06X: %s", patches[i].addr, patches[i].what);
         if (patches[i].hook) {
             LONG rel = (LONG)((const unsigned char *)patches[i].hook - (at + 5));
-            at[0] = 0xE8;
+            at[0] = patches[i].jump ? 0xE9 : 0xE8;
             memcpy(at + 1, &rel, 4);
             memset(at + 5, 0x90, patches[i].size - 5);
         } else {
-            memcpy(at, patches[i].write, patches[i].count);
+            memcpy(at + patches[i].offset, patches[i].write, patches[i].count);
         }
     }
     for (i = n - 1; i >= 0; i--) {
@@ -657,63 +847,234 @@ static int Apply(const Patch *patches, int n, const char *group)
     return 1;
 }
 
-#define COUNT(a) ((int)(sizeof(a) / sizeof((a)[0])))
+/* ---- wide 3D: the patches ---- */
+
+/* Places where the mask's row size (80) is in the instruction at "at" of "size" whole bytes: the bytes are copied to a
+ * code cave with that instruction rewritten with a 32-bit "opcode" and our row size, and a jmp goes there. The other
+ * instructions copied do not depend on where they are, and nothing jumps into the middle of these bytes. */
+static const struct {
+    unsigned int addr;
+    unsigned char size, at;
+    unsigned short opcode;           /* 05 add eax, 0D or eax, C681 add esi, C281 add edx, C781 add edi */
+    unsigned char bytes[12];
+} g_stride_sites[] = {
+    {0x4BF722, 9, 0, 0x05, {0x83, 0xC0, 0x50, 0x5B, 0xA3, 0xE8, 0x4C, 0xC4, 0x00}},
+    {0x4BF7C5, 9, 0, 0x05, {0x83, 0xC0, 0x50, 0x46, 0xA3, 0xE8, 0x4C, 0xC4, 0x00}},
+    {0x4C0B52, 9, 0, 0x05, {0x83, 0xC0, 0x50, 0x5B, 0xA3, 0xE8, 0x4C, 0xC4, 0x00}},
+    {0x4C0BF5, 9, 0, 0x05, {0x83, 0xC0, 0x50, 0x46, 0xA3, 0xE8, 0x4C, 0xC4, 0x00}},
+    {0x4C1F92, 9, 0, 0x05, {0x83, 0xC0, 0x50, 0x5B, 0xA3, 0xE8, 0x4C, 0xC4, 0x00}},
+    {0x4C2035, 9, 0, 0x05, {0x83, 0xC0, 0x50, 0x46, 0xA3, 0xE8, 0x4C, 0xC4, 0x00}},
+    {0x4C33D2, 9, 0, 0x05, {0x83, 0xC0, 0x50, 0x5B, 0xA3, 0xE8, 0x4C, 0xC4, 0x00}},
+    {0x4C3475, 9, 0, 0x05, {0x83, 0xC0, 0x50, 0x46, 0xA3, 0xE8, 0x4C, 0xC4, 0x00}},
+    {0x4C8A1E, 9, 0, 0x05, {0x83, 0xC0, 0x50, 0x5B, 0xA3, 0xE8, 0x4C, 0xC4, 0x00}},
+    {0x4C8A73, 9, 0, 0x05, {0x83, 0xC0, 0x50, 0x46, 0xA3, 0xE8, 0x4C, 0xC4, 0x00}},
+    {0x4C90AE, 9, 0, 0x05, {0x83, 0xC0, 0x50, 0x5B, 0xA3, 0xE8, 0x4C, 0xC4, 0x00}},
+    {0x4C9103, 9, 0, 0x05, {0x83, 0xC0, 0x50, 0x46, 0xA3, 0xE8, 0x4C, 0xC4, 0x00}},
+    {0x4C974E, 9, 0, 0x05, {0x83, 0xC0, 0x50, 0x5B, 0xA3, 0xE8, 0x4C, 0xC4, 0x00}},
+    {0x4C97A3, 9, 0, 0x05, {0x83, 0xC0, 0x50, 0x46, 0xA3, 0xE8, 0x4C, 0xC4, 0x00}},
+    {0x4C9DEE, 9, 0, 0x05, {0x83, 0xC0, 0x50, 0x5B, 0xA3, 0xE8, 0x4C, 0xC4, 0x00}},
+    {0x4C9E43, 9, 0, 0x05, {0x83, 0xC0, 0x50, 0x46, 0xA3, 0xE8, 0x4C, 0xC4, 0x00}},
+    {0x4CD866, 9, 0, 0x05, {0x83, 0xC0, 0x50, 0x5E, 0xA3, 0xE8, 0x4C, 0xC4, 0x00}},
+    {0x4CD8CF, 9, 0, 0x05, {0x83, 0xC0, 0x50, 0x8B, 0x0D, 0xF4, 0x9C, 0x64, 0x01}},
+    {0x4CDC56, 9, 0, 0x05, {0x83, 0xC0, 0x50, 0x5E, 0xA3, 0xE8, 0x4C, 0xC4, 0x00}},
+    {0x4CDCBF, 9, 0, 0x05, {0x83, 0xC0, 0x50, 0x8B, 0x0D, 0xF4, 0x9C, 0x64, 0x01}},
+    {0x4CE9C3, 9, 0, 0x05, {0x83, 0xC0, 0x50, 0x5E, 0xA3, 0xE8, 0x4C, 0xC4, 0x00}},
+    {0x4CE9FA, 9, 0, 0x05, {0x83, 0xC0, 0x50, 0x8B, 0x0D, 0xF4, 0x9C, 0x64, 0x01}},
+    {0x4CECE9, 9, 0, 0x05, {0x83, 0xC0, 0x50, 0x5E, 0xA3, 0xE8, 0x4C, 0xC4, 0x00}},
+    {0x4CED2A, 9, 0, 0x05, {0x83, 0xC0, 0x50, 0x8B, 0x0D, 0xF4, 0x9C, 0x64, 0x01}},
+    {0x4BAC5D, 9, 0, 0x0d, {0x83, 0xC8, 0x50, 0x8B, 0x15, 0xB4, 0x4B, 0xC4, 0x00}},
+    {0x4BB3A6, 9, 0, 0x0d, {0x83, 0xC8, 0x50, 0x8B, 0x15, 0xB4, 0x4B, 0xC4, 0x00}},
+    {0x4BD63B, 5, 0, 0x0d, {0x83, 0xC8, 0x50, 0x2B, 0xCA}},
+    {0x4C7948, 9, 0, 0x0d, {0x83, 0xC8, 0x50, 0x8B, 0x15, 0xB4, 0x4B, 0xC4, 0x00}},
+    {0x4C7A7E, 9, 0, 0x0d, {0x83, 0xC8, 0x50, 0x8B, 0x15, 0xB4, 0x4B, 0xC4, 0x00}},
+    {0x4C81AB, 5, 0, 0x0d, {0x83, 0xC8, 0x50, 0x2B, 0xCA}},
+    {0x4CBE07, 9, 0, 0x0d, {0x83, 0xC8, 0x50, 0x8B, 0x15, 0xB4, 0x4B, 0xC4, 0x00}},
+    {0x4CCEF8, 9, 0, 0x0d, {0x83, 0xC8, 0x50, 0x8B, 0x15, 0xB4, 0x4B, 0xC4, 0x00}},
+    {0x4CE1EC, 9, 0, 0x0d, {0x83, 0xC8, 0x50, 0x8B, 0x15, 0xB4, 0x4B, 0xC4, 0x00}},
+    {0x4CE60D, 9, 0, 0x0d, {0x83, 0xC8, 0x50, 0x8B, 0x15, 0xB4, 0x4B, 0xC4, 0x00}},
+    {0x489108, 5, 0, 0xc681, {0x83, 0xC6, 0x50, 0x85, 0xD2}},
+    {0x4894B7, 5, 0, 0xc681, {0x83, 0xC6, 0x50, 0x8B, 0xD7}},
+    {0x489318, 5, 0, 0xc281, {0x83, 0xC2, 0x50, 0x85, 0xC0}},
+    {0x48961E, 5, 0, 0xc781, {0x83, 0xC7, 0x50, 0x85, 0xD2}},
+};
+
+/* lea/mov of the mask's address (8D /r disp32) */
+static const unsigned int g_mask_refs[] = {
+    0x4BAC4E, 0x4BB397, 0x4BD620, 0x4C7693, 0x4C7933, 0x4C7A69, 0x4C8187, 0x4CBDF8, 0x4CCEE9, 0x4CE1DD, 0x4CE5FE
+};
+static const unsigned char g_mask_ref_reg[] = {0x35, 0x35, 0x35, 0x3D, 0x35, 0x35, 0x35, 0x35, 0x35, 0x35, 0x35};
+
+/* mov edx, 80 */
+static const unsigned int g_stride_edx[] = {0x4C34D1, 0x4C35EF, 0x4C9E91, 0x4C9EEF};
+
+static unsigned char *g_cave;
+static int g_cave_used;
+
+static unsigned char *CaveJump(unsigned char *c, unsigned int to)
+{
+    LONG rel = (LONG)((const unsigned char *)to - (c + 5));
+    *c++ = 0xE9;
+    memcpy(c, &rel, 4);
+    return c + 4;
+}
+
+static int Install3D(void)
+{
+    static Patch p[96];
+    int n = 0, i;
+    unsigned int mask;
+
+    g_stride = g_wide_w / 8;
+    g_mask = VirtualAlloc(NULL, (size_t)g_stride * (VIEW_H + 8), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    g_cave = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!g_mask || !g_cave) {
+        Log("wide 3D: no memory");
+        return 0;
+    }
+    g_mask2d = g_mask;
+    mask = (unsigned int)g_mask;
+    memset(p, 0, sizeof p);
+
+    for (i = 0; i < COUNT(g_stride_sites); i++, n++) {
+        unsigned char *c = g_cave + g_cave_used, *start = c;
+        const unsigned char *b = g_stride_sites[i].bytes;
+        int at = g_stride_sites[i].at, size = g_stride_sites[i].size;
+        unsigned int opcode = g_stride_sites[i].opcode;
+
+        memcpy(c, b, at);
+        c += at;
+        *c++ = (unsigned char)opcode;
+        if (opcode >> 8)
+            *c++ = (unsigned char)(opcode >> 8);
+        memcpy(c, &g_stride, 4);
+        c += 4;
+        memcpy(c, b + at + 3, size - at - 3);        /* the instruction replaced is 3 bytes */
+        c += size - at - 3;
+        c = CaveJump(c, g_stride_sites[i].addr + size);
+        g_cave_used += (int)(c - start);
+        p[n].addr = g_stride_sites[i].addr;
+        p[n].size = size;
+        memcpy(p[n].expect, b, size);
+        p[n].hook = start;
+        p[n].jump = 1;
+    }
+    for (i = 0; i < COUNT(g_mask_refs); i++, n++) {
+        p[n].addr = g_mask_refs[i];
+        p[n].size = 6;
+        p[n].expect[0] = 0x8D;
+        p[n].expect[1] = g_mask_ref_reg[i];
+        p[n].expect[2] = 0xF0, p[n].expect[3] = 0xDC, p[n].expect[4] = 0xC4, p[n].expect[5] = 0x00;
+        memcpy(p[n].write, &mask, 4);
+        p[n].count = 4;
+        p[n].offset = 2;
+    }
+    for (i = 0; i < COUNT(g_stride_edx); i++, n++) {
+        p[n].addr = g_stride_edx[i];
+        p[n].size = 5;
+        p[n].expect[0] = 0xBA, p[n].expect[1] = 0x50;
+        memcpy(p[n].write, &g_stride, 4);
+        p[n].count = 4;
+        p[n].offset = 1;
+    }
+    /* mov dword [ebp-0Ch], mask: push g_mask2d / pop, which changes no register and no flag */
+    for (i = 0; i < 2; i++, n++) {
+        static const unsigned int at[2] = {ADDR_2D_MASK_1, ADDR_2D_MASK_2};
+        static const unsigned char is[7] = {0xC7, 0x45, 0xF4, 0xF0, 0xDC, 0xC4, 0x00};
+        unsigned char *c = g_cave + g_cave_used, *start = c;
+        unsigned int from = (unsigned int)&g_mask2d;
+
+        *c++ = 0xFF, *c++ = 0x35;
+        memcpy(c, &from, 4);
+        c += 4;
+        *c++ = 0x8F, *c++ = 0x45, *c++ = 0xF4;
+        c = CaveJump(c, at[i] + 7);
+        g_cave_used += (int)(c - start);
+        p[n].addr = at[i];
+        p[n].size = 7;
+        memcpy(p[n].expect, is, 7);
+        p[n].hook = start;
+        p[n].jump = 1;
+    }
+    {
+        unsigned int dwords = (unsigned int)g_stride * VIEW_H / 4;
+        Patch rest[] = {
+            {ADDR_CLEAR_COUNT, 5, {0xB9, 0x80, 0x25, 0x00, 0x00}, NULL, {0}, 4, "3D mask cleared whole", 0, 1},
+            {ADDR_MASK_WINDOWS, 6, {0x83, 0xEC, 0x20, 0x56, 0x8B, 0xF1}, (const void *)MaskWindows, {0}, 0, "3D mask windows", 1, 0},
+            {ADDR_3D_BASE, 6, {0x8B, 0x0D, 0x04, 0x9D, 0x64, 0x01}, (const void *)Base3DHook, {0}, 0, "3D drawn from the left edge", 0, 0},
+            {ADDR_VIEWPORT, 5, {0xE8, 0x9A, 0x7E, 0x00, 0x00}, (const void *)ViewportHook, {0}, 0, "3D clip and centre", 0, 0},
+        };
+        memcpy(rest[0].write, &dwords, 4);
+        memcpy(p + n, rest, sizeof rest);
+        n += COUNT(rest);
+    }
+    FlushInstructionCache(GetCurrentProcess(), g_cave, 4096);
+    Log("wide 3D: mask row %d bytes at %08X, %d bytes of code caves", g_stride, mask, g_cave_used);
+    return Apply(p, n, "wide 3D");
+}
 
 static void Install(void)
 {
     const Patch timing[] = {
         {ADDR_LOOP_CHECK, 6, {0x39, 0x2D, 0x14, 0x9D, 0x64, 0x01}, (const void *)LoopHook, {0}, 0,
-         "frame limiter in the main loop"},
+         "frame limiter in the main loop", 0, 0},
         {ADDR_AUTO_SKIP, 5, {0x83, 0xF9, 0x10, 0x73, 0x0B}, NULL, {0x83, 0xF9, AUTO_SKIP_MS}, 3,
-         "Frame Control Auto draws every frame at 60 fps"},
-        {ADDR_OWN_TIMING, 2, {0x7D, 0x58}, NULL, {0x90, 0x90}, 2, "the game's own millisecond limiter off"},
+         "Frame Control Auto draws every frame at 60 fps", 0, 0},
+        {ADDR_OWN_TIMING, 2, {0x7D, 0x58}, NULL, {0x90, 0x90}, 2, "the game's own millisecond limiter off", 0, 0},
     };
     const Patch wide[] = {
         {ADDR_DROP_PRIMARY, 5,
          {0xA1, 0x48, 0xEA, 0x58, 0x01},
-         (const void *)DropPrimaryHook, {0}, 0, "own surface released with the primary"},
+         (const void *)DropPrimaryHook, {0}, 0, "own surface released with the primary", 0, 0},
         {ADDR_MODE_OPTION_1, 6,
          {0x8B, 0x0D, 0x00, 0xB2, 0x59, 0x00},
-         (const void *)ModeRead, {0}, 0, "640x480x16 only (options)"},
+         (const void *)ModeRead, {0}, 0, "640x480x16 only (options)", 0, 0},
         {ADDR_MODE_OPTION_2, 6,
          {0x8B, 0x0D, 0x00, 0xB2, 0x59, 0x00},
-         (const void *)ModeRead, {0}, 0, "640x480x16 only (pause menu, F4)"},
+         (const void *)ModeRead, {0}, 0, "640x480x16 only (pause menu, F4)", 0, 0},
         {ADDR_MODE_SETTINGS, 6,
          {0x89, 0x0D, 0x00, 0xB2, 0x59, 0x00},
-         (const void *)ModeRead, {0}, 0, "640x480x16 only (saved settings)"},
+         (const void *)ModeRead, {0}, 0, "640x480x16 only (saved settings)", 0, 0},
         {ADDR_SHUTDOWN, 5,
          {0xA1, 0x14, 0x74, 0xB4, 0x00},
-         (const void *)ShutdownHook, {0}, 0, "own surface released with DirectDraw"},
+         (const void *)ShutdownHook, {0}, 0, "own surface released with DirectDraw", 0, 0},
         {ADDR_SET_MODE_START, 32,
          {0x8B, 0x0D, 0xB4, 0xB1, 0x59, 0x00, 0xA1, 0x44, 0xEA, 0x58, 0x01, 0x51, 0x8B, 0x0D, 0xBC, 0xB1, 0x59, 0x00, 0x8B, 0x10, 0x51, 0x8B, 0x0D, 0xB8, 0xB1, 0x59, 0x00, 0x51, 0x50, 0xFF, 0x52, 0x54},
-         (const void *)SetMode, {0}, 0, "wide mode at start"},
+         (const void *)SetMode, {0}, 0, "wide mode at start", 0, 0},
         {ADDR_SET_MODE_CHANGE, 32,
          {0x8B, 0x15, 0xB4, 0xB1, 0x59, 0x00, 0xA1, 0x44, 0xEA, 0x58, 0x01, 0x52, 0x8B, 0x15, 0xBC, 0xB1, 0x59, 0x00, 0x8B, 0x08, 0x52, 0x8B, 0x15, 0xB8, 0xB1, 0x59, 0x00, 0x52, 0x50, 0xFF, 0x51, 0x54},
-         (const void *)SetMode, {0}, 0, "wide mode on a mode change"},
+         (const void *)SetMode, {0}, 0, "wide mode on a mode change", 0, 0},
         {ADDR_READY_START, 5,
          {0xB8, 0x01, 0x00, 0x00, 0x00},
-         (const void *)SurfacesReady, {0}, 0, "surfaces at start"},
+         (const void *)SurfacesReady, {0}, 0, "surfaces at start", 0, 0},
         {ADDR_READY_CHANGE, 5,
          {0xB8, 0x01, 0x00, 0x00, 0x00},
-         (const void *)SurfacesReady, {0}, 0, "surfaces on a mode change"},
+         (const void *)SurfacesReady, {0}, 0, "surfaces on a mode change", 0, 0},
         {ADDR_LOCKED, 5,
          {0xB8, 0x01, 0x00, 0x00, 0x00},
-         (const void *)LockedHook, {0}, 0, "the picture centred in the back buffer"},
+         (const void *)LockedHook, {0}, 0, "the picture centred in the back buffer", 0, 0},
         {ADDR_PRESENT, 5,
          {0xA1, 0x60, 0xEA, 0x58, 0x01},
-         (const void *)PresentHook, {0}, 0, "black around the picture"},
+         (const void *)PresentHook, {0}, 0, "black around the picture", 0, 0},
         {ADDR_MOVIE_MOVE_1, 6,
          {0xFF, 0x15, 0xD0, 0xB1, 0x4D, 0x00},
-         (const void *)MovieMove, {0}, 0, "movie window centred"},
+         (const void *)MovieMove, {0}, 0, "movie window centred", 0, 0},
         {ADDR_MOVIE_MOVE_2, 6,
          {0xFF, 0x15, 0xD0, 0xB1, 0x4D, 0x00},
-         (const void *)MovieMove, {0}, 0, "movie window centred"},
+         (const void *)MovieMove, {0}, 0, "movie window centred", 0, 0},
     };
 
     Apply(timing, COUNT(timing), "frame rate");
     ReadAspect();
-    if (g_wide_w && !Apply(wide, COUNT(wide), "wide screen"))
+    if (g_wide_w && !Apply(wide, COUNT(wide), "wide screen")) {
         g_wide_w = g_wide_h = 0;
+    } else if (g_wide_w && g_buffered) {
+        char text[8];
+        GetPrivateProfileStringA("LastBronxTweaks", "Wide3D", "on", text, sizeof text, g_inipath);
+        if (lstrcmpiA(text, "off"))
+            g_wide3d = Install3D();
+        else
+            Log("wide 3D off: the 4:3 picture in the middle");
+    }
 }
 
 BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)

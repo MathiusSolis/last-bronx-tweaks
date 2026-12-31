@@ -169,10 +169,50 @@ GDI drawing on the primary uses an anisotropic mapping from 640x480 to the pictu
 and since the game never sends MCI_PUT, so is the video's destination. `Presentation = mode` keeps 0.2's wide display
 mode.
 
+The first 0.3.0 run ended with a call to NULL at quit: the Flip hook painted a back buffer whose surfaces had already
+been released. Since 0.4.0 the hook draws only while the surfaces exist, and returns without the game's Flip when there
+is no primary surface.
+
+### Stage 2 (mod 0.4.0, `Wide3D = on`): the 3D over the whole width
+
+Our surface is 640 + 64k columns (1728 for 32:9, 896 for 16:9), of which the columns with the screen's shape are
+shown (1706, 854). The game's picture starts at column (W-640)/2, a multiple of 32. Mask row: W/8 bytes (216, 112).
+
+| What | Where | Change |
+| --- | --- | --- |
+| row size `add eax,80` | 24 places, 4BF722-4CED2A | jmp to a code cave with `add eax,imm32` |
+| row size `or eax,80` | 10 places, 4BAC5D-4CE60D | the same with `or` |
+| row size in the 2D through the mask | 489108, 489318, 4894B7, 48961E | the same with `add esi/edx/edi` |
+| row size `mov edx,80` | 4C34D1, 4C35EF, 4C9E91, 4C9EEF | immediate |
+| mask address | 11 `lea` (4BAC4E-4CE5FE) | our mask |
+| 2D through the mask | 489078, 489460 | our mask + (W-640)/16 bytes (cave: push/pop) |
+| mask cleared each frame | 4C769B | W/8*480/4 dwords |
+| mask with windows (FUN_00475B70) | 475B70 | replaced; rectangles shifted, the 640 edges widened |
+| view width for clipping and spans | 5BF4E0 | W, set at each Lock and viewport |
+| clip rectangle and centre | 433A21 (end of FUN_00433870) | shifted; a rectangle reaching 0 or 640 reaches 0 or W |
+| 3D base | 4AE3FE (view x for the 3D) | the surface's left edge; the sides are blanked there |
+
+The 2D code keeps the 640 view (0xB47424) and the base in the middle. The wide view applies only with the screen size
+option at full. Side columns are blanked before the 3D of each frame (the game never clears the picture), and the
+black bars are not painted over a frame that drew 3D. The mask's row table (0xC4CDF0, FUN_004C7610) is not read
+anywhere and is left alone.
+
+Not verified in the game: that the list of places is complete (a missed one would draw garbage or crash); whether the
+list drawn by FUN_00494FB0 holds screen-space 2D, which would appear shifted left; object culling in the game logic,
+which may drop objects at the sides; 2D backdrops made for 640 columns, which leave the sides black.
+
+### A taller picture (higher internal resolution), not implemented
+
+Wanted later as a menu option (960x720, 1280x960, 1440x1080, 1920x1080). What it needs besides the above:
+
+- the row offset table at 0x20F6900 has 480 entries (other data follows): move it and patch its readers;
+- the mask: W/8 x H bytes (already ours), the clear count, and the 480 in FUN_00475B70's replacement;
+- projection: focal lengths (FUN_00433A30) and viewport (FUN_00433870) scaled by H/480;
+- 2D and fonts are made for 640x480 (tile mask 80x60 at 0x1615E78, images blitted 1:1): they would have to be drawn
+  into a 640x480 layer and scaled, or stay small;
+- the software rasterizer's cost grows with the pixels: 1706x480 is 2.7 times 640x480, 1920x1080 is 6.75 times.
+
 ### Next
 
-1. Test the presentation.
-2. Mask relocated, row size W/8 rounded up to 4 (216 for 1704: beyond the imm8, so code caves); view width 0x5BF4E0 /
-   0xB47424 = W; 3D base at the left edge; projection centre and clip rectangle (FUN_00433870) shifted; the 2D
-   composition through the mask (FUN_00488F70) offset by (W-640)/2.
-3. 2D compositing that assumes 640 columns, screen by screen; object culling; polygon list sizes.
+1. Test 0.4.0.
+2. 2D backdrops over the sides, object culling.
