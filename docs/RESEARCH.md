@@ -395,6 +395,44 @@ is a still picture, so a new field of view shows after resuming.
 The title and option screens draw their entries as pictures, not with the text functions, so no line was added there.
 Aspect and Presentation need a restart and are not in the page.
 
+### T7 full subpixel precision: stage A, inventory and design (chosen by the user; no code yet)
+
+**Which path draws the fighters:** the sorted list (their textures were what broke when the replay mixed up its
+globals). Its fillers are x87, not MMX: the MMX switch (0x1649CE8) only chooses between the mask rasterizers. This path
+has **no polygon clipper** (FUN_00495320 rejects polygons outside the guard rectangle, the fillers clip rows and spans),
+so it is the cheapest place to start and the most visible.
+
+| Step | Where | Notes |
+| --- | --- | --- |
+| projection | FUN_00434A10 (ecx = model vertex, edx... -> [ecx] view x, y, z; `fistp` x to +0Ch, y to +10h) | table 0x161F2C8, 20 bytes a vertex; FUN_00434C00 the same for trails |
+| list entry | FUN_00494C60 (quads), FUN_00494DD0 (effects) | 0x164CA80, 0x28 bytes, up to 2000: four x,y as int16 at +0..+0Fh; attribute pointer +10h, textures +14h/+18h |
+| sort and draw | FUN_00494FB0 -> FUN_0043A180 (textured), FUN_0042D880 (flag 40h, and flat) | each sorts the four packed x\|y<<16 words (by y), splits them with sar/shl, `fild`s them and sets up x87 edges; dy reciprocals from 0x16E54A0 by whole rows; row starts from the table at 0x20F6900 |
+
+FUN_00494DD0 uses +1Ch..+27h of its entries, so fractions cannot live in the entry: a parallel array indexed by
+(entry - 0x164CA80) / 0x28.
+
+**Format:** the game's integers stay as they are (rounded, `fistp`); beside them the remainder (exact - rounded,
+-0.5..0.5) as floats: per projected vertex, indexed by (table entry - 0x161F2C8) / 20, copied to the list's parallel
+array by FUN_00494C60 (by its four vertex indices; zero for FUN_00494DD0).
+
+**Fill rule:** as now the samples are at whole columns and rows; with exact vertices a row y is drawn when
+y0 <= y < y1 (first row ceil(y0)) and a column x when left <= x < right. Edges start at x0 + slope * (first row - y0);
+u and v along the edges move by the same prestep, and each span by (first column - exact left) times the column step.
+
+**Stages**
+
+| Stage | Content | State |
+| --- | --- | --- |
+| A | this inventory and design | done |
+| B | capture the fractions (hooks at 434A10, 434C00, 494C60, 494DD0) behind `Subpixel = on\|off` (default off), log counts; no visual change | to do |
+| C1 | x fractions in 0043A180, then 0042D880 (fighters' vertical edges) | to do |
+| C2 | y fractions with prestep and row counts in the same two | to do |
+| D | meshes and trails: keep the fraction through FUN_004B5370 / 004B78C0, the integer clipper FUN_004B3350 / 004B45A0, then the mask rasterizers (MMX: 004C76C0, 004C7FE0, 004CE050, 004CE4F0; plain: 004B9E90, 004BCC80, 004CB6C0, 004CC9B0) | to do |
+
+Before B: read each filler's setup to the end (which x87 slot holds which vertex, where the row counts come from), and
+log 0x1649CE8 to confirm the MMX mask rasterizers are the ones in use. The interpolation replay re-projects through the
+same functions, so it needs nothing of its own.
+
 ### A taller picture (higher internal resolution), not implemented
 
 Wanted later as a menu option (960x720, 1280x960, 1440x1080, 1920x1080). What it needs besides the above:
