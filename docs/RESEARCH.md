@@ -377,6 +377,24 @@ A cheaper way to the same visible result is a finer picture: drawing at 2x (3456
 vertex snapping and smooths the edges with the fillers unchanged. It needs the 480-row items listed below and costs
 about 4 times the rasterization (about 1.7 ms a frame today at 1728 x 480).
 
+### In-game menu (mod 0.8.0, T3)
+
+The offline pause is mode 0x80000001 (Esc; FUN_004AD800 keeps the dimmed picture), handled by FUN_00472330 from the
+main loop (call at 0x4AE5CB): FUN_00471F90 draws a title and three lines (four in training, with its combination list;
+string tables 0x5A2B98 and 0x5A2BE8, by language 0x158EA84) with FUN_00471000 (fastcall x, y; text; x = -10 centres;
+colour 0x15B7438) and the selected one with FUN_004714B0; FUN_004720F0 reads the keys (table 0x5A1AB8: arrows, Enter,
+Esc) and both pads' new presses (0x211F4C8 / 0x211F4DC: up 0x2000, down 0x1000, left 0x8000, right 0x4000, confirm
+0x60000) and acts; the move sound is FUN_00492ED0(0xA01107). The cursor is 0x15B7418, the open flag 0x15B7420.
+
+The mod replaces that call with its own version, which adds a line, LAST BRONX TWEAKS, above the exit line, and a page: INTERPOLATION,
+FIELD OF VIEW, BACK. Up and down move, left and right change a value (stopping at the ends), confirm steps it (wrapping)
+or goes back. Values are written to the INI at once, keeping its comments, and INI edits show within a second. Esc is
+the game's own and ends the pause from the page too. Network games keep the game's menu. The screen kept for the pause
+is a still picture, so a new field of view shows after resuming.
+
+The title and option screens draw their entries as pictures, not with the text functions, so no line was added there.
+Aspect and Presentation need a restart and are not in the page.
+
 ### A taller picture (higher internal resolution), not implemented
 
 Wanted later as a menu option (960x720, 1280x960, 1440x1080, 1920x1080). What it needs besides the above:

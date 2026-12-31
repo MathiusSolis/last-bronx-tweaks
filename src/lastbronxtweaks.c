@@ -24,6 +24,7 @@
  *   is read again when it changes.
  * - FrameRate: more frames than the game's 60 steps a second, in fights, by drawing each step's scene again with its
  *   matrices part of the way from the step before. See "interpolation" below.
+ * - Menu: the pause menu has a LAST BRONX TWEAKS line with a page of the settings. See "in-game menu" below.
  *
  * Addresses are of lb.exe (image base 0x400000, no relocations); details in docs/RESEARCH.md.
  */
@@ -37,7 +38,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#define VERSION "0.7.4"
+#define VERSION "0.8.1"
 #define SECTION "LastBronxTweaks"
 #define INI_MAX 32768
 #define GAME_RATE 60                 /* logic steps per second the game is made for */
@@ -514,7 +515,6 @@ static int IniEdit(const char *in, int n, const char *key, const char *value, ch
     }
 }
 
-__attribute__((unused))   /* the in-game menu will use it */
 static void IniSet(const char *key, const char *value)
 {
     static char in[INI_MAX], out[INI_MAX + 256];
@@ -2685,6 +2685,289 @@ static void InstallInterpolation(void)
     g_interp_ok = Apply(p, KINDS + 1, "interpolation");
 }
 
+/* ---- in-game menu ----
+ *
+ * The pause menu (FUN_00472330: text drawn over the dimmed picture) gets a line, LAST BRONX TWEAKS, above its exit line, which
+ * opens a page of the mod's settings. It is drawn with the game's text functions, moved with the game's keys (arrows,
+ * Enter) and each player's pad as the game reads them, and writes the INI at once. Network games keep the game's menu. */
+
+#define ADDR_PAUSE_CALL      0x4AE5CBu   /* main loop: call FUN_00472330 */
+#define ADDR_PAUSE_MENU      0x472330u
+#define ADDR_PAUSE_OPEN      0x15B7420u  /* cleared when the pause ends */
+#define ADDR_PAUSE_CURSOR    0x15B7418u
+#define ADDR_KEY_HELD        0x5A16FCu   /* 1 while a key that has acted is still down */
+#define ADDR_KEY_TABLE       0x5A1AB8u   /* {virtual key, bit} pairs, a zero ends it */
+#define ADDR_PAD_1           0x211F4C8u  /* each player's newly pressed buttons */
+#define ADDR_PAD_2           0x211F4DCu
+#define ADDR_LANGUAGE        0x158EA84u
+#define ADDR_TEXT_COLOUR     0x15B7438u  /* 0 title, 2 line */
+#define SOUND_MOVE           0xA01107u
+
+enum { KEY_UP = 1, KEY_DOWN = 2, KEY_LEFT = 4, KEY_RIGHT = 8, KEY_OK = 16 };
+
+typedef void (__attribute__((fastcall)) *TextFn)(int x, int y, const char *text);
+
+static const int g_line_y[5] = {0xB9, 0xD2, 0xEB, 0x104, 0x11D};
+static int g_page, g_row;                    /* on our page; the line of it */
+
+/* A line of the pause screen: centred (x = -10) or the game's column; highlighted or not. */
+static void Text(int x, int y, const char *text, int selected)
+{
+    TextFn volatile normal = (TextFn)0x471000, marked = (TextFn)0x4714B0;
+
+    if (selected)
+        marked(x, y, text);
+    else {
+        *(volatile int *)ADDR_TEXT_COLOUR = x < 0 && y == 0xA0 ? 0 : 2;
+        normal(x, y, text);
+    }
+}
+
+/* What the game's pause menu reads: the keys (once a press) and both pads. */
+static int ReadKeys(void)
+{
+    const unsigned int *key = (const unsigned int *)ADDR_KEY_TABLE;
+    unsigned int held = 0, pads, keys, out = 0;
+
+    Call(0x46EC80, 0);
+    Call(0x413C10, 0);
+    for (; key[0]; key += 2)
+        if (GetAsyncKeyState(key[0]) < 0)
+            held |= key[1];
+    keys = held;
+    if (*(volatile int *)ADDR_KEY_HELD == 1) {
+        if (!held)
+            *(volatile int *)ADDR_KEY_HELD = 0;
+        else
+            keys = 0;
+    }
+    if (keys)
+        *(volatile int *)ADDR_KEY_HELD = 1;
+    pads = *(const volatile unsigned int *)ADDR_PAD_1 | *(const volatile unsigned int *)ADDR_PAD_2;
+    if ((pads & 0x2000) || (keys & 1))
+        out |= KEY_UP;
+    else if ((pads & 0x1000) || (keys & 2))
+        out |= KEY_DOWN;
+    else if ((pads & 0x8000) || (keys & 4))
+        out |= KEY_LEFT;
+    else if ((pads & 0x4000) || (keys & 8))
+        out |= KEY_RIGHT;
+    else if ((pads & 0x60000) || (keys & 16))
+        out |= KEY_OK;
+    return out;
+}
+
+static const int g_menu_rates[] = {60, 75, 90, 100, 120, 144, 165, 180, 240, 360};
+#define MENU_RATES (int)(sizeof g_menu_rates / sizeof g_menu_rates[0])
+
+static void RateText(char *out, int size)
+{
+    if (!g_interp_ok)
+        snprintf(out, size, "INTERPOLATION: NOT AVAILABLE");
+    else if (g_rate <= GAME_RATE)
+        snprintf(out, size, "INTERPOLATION: 60 FPS - NATIVE");
+    else
+        snprintf(out, size, "INTERPOLATION: %d FPS%s", g_rate, g_rate == 120 ? " (DEFAULT)" : "");
+}
+
+/* One step along the list, ending at its ends; with "wrap", from the last back to the first. */
+static void ChangeRate(int dir, int wrap)
+{
+    char value[16];
+    int i, at = 0;
+
+    if (!g_interp_ok)
+        return;
+    for (i = 0; i < MENU_RATES; i++)
+        if (g_menu_rates[i] == g_rate)
+            at = i;
+    at += dir;
+    if (at < 0)
+        at = wrap ? MENU_RATES - 1 : 0;
+    if (at >= MENU_RATES)
+        at = wrap ? 0 : MENU_RATES - 1;
+    if (g_menu_rates[at] == GAME_RATE)
+        strcpy(value, "native");
+    else
+        sprintf(value, "%d", g_menu_rates[at]);
+    IniSet("FrameRate", value);
+    ReadRate();
+}
+
+/* The view's angles, to the nearest 5 degrees the menu steps by; "own" is the screen's, "asked" the INI's (0 auto). */
+static void Angles(int *own, int *low, int *high, int *now)
+{
+    double columns = g_wide3d ? g_visible_w : 640;
+    char text[32];
+    double asked;
+
+    *own = (int)(ViewAngle(columns, FOCAL_GAME) / 5.0 + 0.5) * 5;
+    *low = (int)ceil(ViewAngle(columns, FOCAL_GAME * NARROWEST_FACTOR) / 5.0 - 1e-6) * 5;
+    *high = (int)floor(ViewAngle(columns, FOCAL_GAME * WIDEST_FACTOR) / 5.0 + 1e-6) * 5;
+    GetPrivateProfileStringA(SECTION, "FieldOfView", "auto", text, sizeof text, g_inipath);
+    asked = atof(text);
+    *now = asked > 0 ? (int)(asked + 0.5) : 0;
+    if (*now && *now < *low)
+        *now = *low;
+    if (*now > *high)
+        *now = *high;
+}
+
+static void FovText(char *out, int size)
+{
+    int own, low, high, now;
+
+    Angles(&own, &low, &high, &now);
+    if (!now)
+        snprintf(out, size, "FIELD OF VIEW: %d (DEFAULT)", own);
+    else
+        snprintf(out, size, "FIELD OF VIEW: %d", now);
+}
+
+/* To the next multiple of 5; the screen's own is written as auto. */
+static void ChangeFov(int dir, int wrap)
+{
+    char value[16];
+    int own, low, high, now, next;
+
+    Angles(&own, &low, &high, &now);
+    if (!now)
+        now = own;
+    next = dir > 0 ? (now / 5 + 1) * 5 : ((now + 4) / 5 - 1) * 5;
+    if (next > high)
+        next = wrap ? low : high;
+    if (next < low)
+        next = wrap ? high : low;
+    if (next == own)
+        strcpy(value, "auto");
+    else
+        sprintf(value, "%d", next);
+    IniSet("FieldOfView", value);
+    ReadFov();
+}
+
+/* Our page: two settings and BACK. */
+static void Page(void)
+{
+    char line[3][64];
+    int key, i;
+
+    RateText(line[0], sizeof line[0]);
+    FovText(line[1], sizeof line[1]);
+    strcpy(line[2], "BACK");
+    Text(-10, 0xA0, "LAST BRONX TWEAKS", 0);
+    for (i = 0; i < 3; i++)
+        Text(-10, g_line_y[i], line[i], i == g_row);
+
+    key = ReadKeys();
+    if (key & (KEY_UP | KEY_DOWN)) {
+        g_row = (g_row + (key & KEY_UP ? 2 : 1)) % 3;
+        Call(0x492ED0, SOUND_MOVE);
+    } else if (key & (KEY_LEFT | KEY_RIGHT | KEY_OK)) {
+        int dir = key & KEY_LEFT ? -1 : 1, wrap = (key & KEY_OK) != 0;
+        if (g_row == 0)
+            ChangeRate(dir, wrap);
+        else if (g_row == 1)
+            ChangeFov(dir, wrap);
+        else if (key & KEY_OK)
+            g_page = 0;
+        else
+            return;
+        Call(0x492ED0, SOUND_MOVE);
+    }
+}
+
+/* What the game's own lines do (FUN_004720F0); "training" has one more, its combination list. */
+static void GameLine(int line, int training)
+{
+    HWND window = *(HWND *)0x1649CD8;
+    WPARAM key = *(const volatile unsigned short *)0x1649D20;
+
+    *(volatile int *)ADDR_PAUSE_OPEN = 0;
+    if (line == 0)
+        PostMessageA(window, WM_KEYDOWN, key, 0);            /* the key that paused: resume */
+    else if (training && line == 1) {
+        Call(0x493300, 0);
+        Call(0x4A3910, 0);
+        *(volatile int *)0x20FFD08 = 8;
+        *(volatile int *)0x20FFD10 = 0;
+        PostMessageA(window, WM_KEYDOWN, key, 0);
+    } else if (line == (training ? 2 : 1))
+        *(volatile int *)0x1649D0C = 1;                      /* restart */
+    else
+        DestroyWindow(window);                               /* exit */
+}
+
+/* In place of the pause menu's function. */
+__attribute__((force_align_arg_pointer))
+static void __cdecl PauseMenu(void)
+{
+    int training = *(const volatile int *)0x20FFEDC == 10 && *(const volatile int *)0x20FFD08 == 6;
+    int own = training ? 4 : 3, lines = own + 1, i, key;          /* the game's lines, and all of them with ours */
+    int ours = own - 1;                                            /* our place: just above the game's last, exit */
+    int language = GAME_INT(ADDR_LANGUAGE), *cursor = (int *)ADDR_PAUSE_CURSOR;
+    const char *const *text;
+
+    if (GAME_INT(0x15B7680) != 0) {                                /* network game */
+        Call(ADDR_PAUSE_MENU, 0);
+        return;
+    }
+    if (!GAME_INT(ADDR_PAUSE_OPEN)) {
+        *cursor = 0;
+        g_page = 0;
+        *(volatile int *)ADDR_PAUSE_OPEN = 1;
+    }
+    if (g_page) {
+        Page();
+        return;
+    }
+    /* the title and lines in the game's language */
+    text = (const char *const *)(training ? 0x5A2BE8 + language * 20 : 0x5A2B98 + language * 16);
+    Text(-10, 0xA0, text[0], 0);
+    if (*cursor < 0 || *cursor >= lines)
+        *cursor = 0;
+    for (i = 0; i < lines; i++)                    /* i > ours: the game's line i - 1, in the table at [i] */
+        Text(0xFF, g_line_y[i], i == ours ? "LAST BRONX TWEAKS" : text[i < ours ? i + 1 : i], 0);
+    /* the highlight goes over the plain line, as the game draws it */
+    i = *cursor;
+    Text(0xFF, g_line_y[i], i == ours ? "LAST BRONX TWEAKS" : text[i < ours ? i + 1 : i], 1);
+
+    key = ReadKeys();
+    if (key & KEY_UP) {
+        if (*cursor > 0) {
+            --*cursor;
+            Call(0x492ED0, SOUND_MOVE);
+        }
+    } else if (key & KEY_DOWN) {
+        if (*cursor < lines - 1) {
+            ++*cursor;
+            Call(0x492ED0, SOUND_MOVE);
+        }
+    } else if (key & KEY_OK) {
+        if (*cursor == ours) {
+            g_page = 1;
+            g_row = 0;
+            Call(0x492ED0, SOUND_MOVE);
+        } else
+            GameLine(*cursor < ours ? *cursor : *cursor - 1, training);
+    }
+}
+
+static void InstallMenu(void)
+{
+    Patch p[1];
+    LONG rel = (LONG)(ADDR_PAUSE_MENU - (ADDR_PAUSE_CALL + 5));
+
+    memset(p, 0, sizeof p);
+    p[0].addr = ADDR_PAUSE_CALL;
+    p[0].size = 5;
+    p[0].expect[0] = 0xE8;
+    memcpy(p[0].expect + 1, &rel, 4);
+    p[0].hook = (const void *)PauseMenu;
+    p[0].what = "pause menu with the mod's line";
+    Apply(p, 1, "in-game menu");
+}
+
 static void Install(void)
 {
     const Patch timing[] = {
@@ -2755,6 +3038,7 @@ static void Install(void)
     }
     InstallFov();
     InstallInterpolation();
+    InstallMenu();
     CheckIni();
 }
 
