@@ -20,6 +20,8 @@
  * - Presentation = mode: the wide display mode closest in shape (864x486 or 768x480), without a surface of ours.
  * In both, the pointer Lock gives the game is moved to the middle, GDI drawing and the movie window follow, and the
  * rest is painted black. Aspect = 4:3 patches none of this.
+ * - FieldOfView: the focal lengths the game hands its projection are scaled, and the sky panorama with them. The INI
+ *   is read again when it changes.
  *
  * Addresses are of lb.exe (image base 0x400000, no relocations); details in docs/RESEARCH.md.
  */
@@ -28,11 +30,14 @@
 #include <mmsystem.h>
 #include <ddraw.h>
 #include <digitalv.h>
+#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 
-#define VERSION "0.5.0"
+#define VERSION "0.6.1"
+#define SECTION "LastBronxTweaks"
+#define INI_MAX 32768
 #define GAME_RATE 60                 /* logic steps per second the game is made for */
 
 #define ADDR_LOOP_CHECK 0x4AE1B3u    /* main loop, after the messages: cmp [1649D14h], ebp */
@@ -95,6 +100,28 @@
 #define ADDR_PAUSED          0x1649CD4u
 #define ADDR_PIXEL_FORMAT    0x5BF4F4u   /* 22Bh = 555 */
 
+/* field of view */
+#define ADDR_SET_FOCAL       0x433A30u   /* stdcall (float fx, float fy): the projection's focal lengths */
+#define ADDR_CAMERA_FOCAL    0x415940u   /* stdcall (fx, fy): the fight and replay camera's; calls the above */
+#define ADDR_SKY_MASK_STRIDE 80          /* bytes of a row of the game's own mask */
+#define ADDR_SKY_IMAGE_W     0xAEEE50u
+#define ADDR_SKY_IMAGE_H     0xAEEE54u
+#define ADDR_SKY_ROWS        0xAEEE4Cu   /* rows of it on screen, and with what is filled below it */
+#define ADDR_SKY_ALL_ROWS    0xAEEE48u
+#define ADDR_STAGE_SKY       0xAEEE40u
+#define ADDR_STAGE_STATE     0x20FFD10u
+#define ADDR_CENTRE_Y        0xB479D4u
+#define ADDR_2D_BASE         0x1615E58u  /* the surface as FUN_00488F70 has it, and its pitch */
+#define ADDR_2D_PITCH        0x1615E5Cu
+#define ADDR_INTERLACE       0x161A9A8u
+#define FOCAL_GAME           512.0       /* the focal length of the game's normal view */
+/* The sky is magnified about the middle row of the view (240), so a smaller focal length needs rows of the panorama
+ * above the ones the game shows: with the factor f, 240 * (1 / f - 1) of them. The level camera has 317 above on the
+ * stage measured (its panorama row at the top of the screen), and the stages' offsets take up to 70 of those. */
+#define SKY_ROWS_ABOVE       240.0
+#define WIDEST_FACTOR        (240.0 / (240.0 + SKY_ROWS_ABOVE))
+#define NARROWEST_FACTOR     2.0         /* zooming in shows nothing new: a limit for sense only */
+
 #define ADDR_MODE_W     0x59B1B8u    /* the mode the game asks for */
 #define ADDR_MODE_H     0x59B1BCu
 #define ADDR_MODE_BPP   0x59B1B4u
@@ -125,6 +152,8 @@ static volatile int g_sky_w, g_sky_x; /* the width and view x FUN_00488F70 is to
 static int g_sky_drawn;              /* this frame's sky has been drawn over the sides */
 static volatile unsigned char g_filled;   /* this frame was filled with the background colour */
 static int g_dimmed;                 /* the sides hold the dimmed picture of a pause */
+static float g_zoom = 1.0f;          /* INI FieldOfView as a factor of the focal lengths; 1 = the screen's own view */
+static FILETIME g_ini_time;
 static int g_mark;                   /* INI MarkWideArea: paint the unused area blue */
 
 static void Log(const char *fmt, ...)
@@ -136,6 +165,8 @@ static void Log(const char *fmt, ...)
     fputc('\n', f);
     fclose(f);
 }
+
+static void CheckIni(void);
 
 /* Called once per turn of the main loop: waits until this turn is due. The schedule is kept on the performance counter
  * with the division's remainder carried over, so it does not drift; a turn that is late by up to one frame is made up
@@ -156,6 +187,8 @@ static void __cdecl FrameLimit(void)
         report_start = GetTickCount();
         Log("main loop reached, limiting to %d frames per second", GAME_RATE);
     }
+    if (frames % GAME_RATE == 0)
+        CheckIni();
     step = freq / GAME_RATE;
     QueryPerformanceCounter(&t);
     if (!due || t.QuadPart - due > step) {
@@ -197,6 +230,101 @@ __attribute__((naked)) static void LoopHook(void)
             "popal\n\t"
             "cmpl %%ebp, 0x1649D14\n\t"
             "ret" : : "i"(FrameLimit));
+}
+
+/* ---- the INI: writing a value keeping comments and layout (for the in-game menu), and noticing changes ---- */
+
+static int IniEdit(const char *in, int n, const char *key, const char *value, char *out, int cap)
+{
+    const char *const section = "[" SECTION "]";
+    int at = n >= 3 && !memcmp(in, "\xEF\xBB\xBF", 3) ? 3 : 0;
+    int inside = 0, found = 0, after = -1, klen = (int)strlen(key), vlen = (int)strlen(value), from = 0, to = 0, len;
+    const char *nl = memchr(in, '\n', n);
+    const char *eol = !nl || (nl > in && nl[-1] == '\r') ? "\r\n" : "\n";
+    while (at < n && !found) {
+        const char *end = memchr(in + at, '\n', n - at);
+        int next = end ? (int)(end - in) + 1 : n, stop = end ? (int)(end - in) : n, i = at;
+        if (stop > at && in[stop - 1] == '\r')
+            stop--;
+        while (i < stop && (in[i] == ' ' || in[i] == '\t'))
+            i++;
+        if (i < stop && in[i] == '[') {
+            inside = stop - i >= (int)strlen(section) && !_strnicmp(in + i, section, strlen(section));
+            if (inside)
+                after = next;
+        } else if (inside && i < stop && in[i] != ';') {
+            after = next;
+            if (stop - i > klen && !_strnicmp(in + i, key, klen)) {
+                int j = i + klen;
+                while (j < stop && (in[j] == ' ' || in[j] == '\t'))
+                    j++;
+                if (j < stop && in[j] == '=') {
+                    j++;
+                    while (j < stop && (in[j] == ' ' || in[j] == '\t'))
+                        j++;
+                    from = j;
+                    to = stop;
+                    found = 1;
+                }
+            }
+        }
+        at = next;
+    }
+    if (found) {
+        int space = from == to && from > 0 && in[from - 1] == '=';     /* "Key =" with nothing after it */
+        len = from + space + vlen + (n - to);
+        if (len > cap)
+            return -1;
+        memcpy(out, in, from);
+        if (space)
+            out[from] = ' ';
+        memcpy(out + from + space, value, vlen);
+        memcpy(out + from + space + vlen, in + to, n - to);
+        return len;
+    }
+    {
+        char line[128];
+        int pos = after < 0 ? n : after;
+        int broken = pos > 0 && in[pos - 1] != '\n';
+        int l = snprintf(line, sizeof line, "%s%s%s%s = %s%s", broken ? eol : "", after < 0 ? section : "",
+                         after < 0 ? eol : "", key, value, eol);
+        if (l < 0 || l >= (int)sizeof line || n + l > cap)
+            return -1;
+        memcpy(out, in, pos);
+        memcpy(out + pos, line, l);
+        memcpy(out + pos + l, in + pos, n - pos);
+        return n + l;
+    }
+}
+
+__attribute__((unused))   /* the in-game menu will use it */
+static void IniSet(const char *key, const char *value)
+{
+    static char in[INI_MAX], out[INI_MAX + 256];
+    char tmp[MAX_PATH + 8];
+    FILE *f = fopen(g_inipath, "rb");
+    int n = 0, len, ok;
+    if (f) {
+        n = (int)fread(in, 1, sizeof in, f);
+        fclose(f);
+    }
+    /* too long to be edited whole, or UTF-16: left alone */
+    if (n >= INI_MAX || (n >= 2 && (unsigned char)in[0] == 0xFF && (unsigned char)in[1] == 0xFE)) {
+        Log("INI: not written (%s = %s): too long or not an 8-bit text file", key, value);
+        return;
+    }
+    len = IniEdit(in, n, key, value, out, sizeof out);
+    snprintf(tmp, sizeof tmp, "%s.tmp", g_inipath);
+    f = len < 0 ? NULL : fopen(tmp, "wb");
+    ok = f && fwrite(out, 1, len, f) == (size_t)len;
+    if (f && fclose(f))
+        ok = 0;
+    if (ok && MoveFileExA(tmp, g_inipath, MOVEFILE_REPLACE_EXISTING))
+        Log("INI: %s = %s written", key, value);
+    else {
+        DeleteFileA(tmp);
+        Log("INI: %s = %s could not be written", key, value);
+    }
 }
 
 /* ---- crash report ---- */
@@ -569,6 +697,139 @@ __attribute__((naked)) static void ViewportHook(void)
             "ret" : : "i"(AfterViewport));
 }
 
+/* ---- field of view ---- */
+
+/* The horizontal angle, in degrees, of "columns" pixels seen with a focal length. */
+static double ViewAngle(double columns, double focal)
+{
+    return 2.0 * atan(columns / 2.0 / focal) * 180.0 / 3.14159265358979323846;
+}
+
+/* INI FieldOfView: auto (the view the screen's shape gives) or the horizontal angle of the game's normal camera in
+ * degrees. Only the ratio to the automatic view is kept: the fight camera zooms by itself and is scaled by it. */
+static void ReadFov(void)
+{
+    char text[32];
+    float zoom = 1.0f, last = g_zoom;
+    double columns = g_wide3d ? g_visible_w : 640, natural = ViewAngle(columns, FOCAL_GAME), angle;
+    static int said;
+
+    GetPrivateProfileStringA(SECTION, "FieldOfView", "auto", text, sizeof text, g_inipath);
+    angle = atof(text);              /* 0 for auto */
+    if (angle > 0) {
+        /* the most is what the sky panorama covers */
+        double low = ViewAngle(columns, FOCAL_GAME * NARROWEST_FACTOR);
+        double high = ViewAngle(columns, FOCAL_GAME * WIDEST_FACTOR);
+        if (angle < low)
+            angle = low;
+        if (angle > high)
+            angle = high;
+        zoom = (float)(columns / 2.0 / tan(angle * 3.14159265358979323846 / 360.0) / FOCAL_GAME);
+    }
+    g_zoom = zoom;
+    if (!said || zoom != last) {
+        said = 1;
+        Log("field of view %s: %.1f degrees across (the screen's own: %.1f; from %.1f to %.1f, the most the sky "
+            "covers)%s", text, ViewAngle(columns, FOCAL_GAME * zoom), natural,
+            ViewAngle(columns, FOCAL_GAME * NARROWEST_FACTOR), ViewAngle(columns, FOCAL_GAME * WIDEST_FACTOR),
+            angle > 0 && fabs(ViewAngle(columns, FOCAL_GAME * zoom) - atof(text)) > 0.05 ? ": limited" : "");
+    }
+}
+
+/* Once a second: a changed INI is read again. */
+static void CheckIni(void)
+{
+    WIN32_FILE_ATTRIBUTE_DATA now;
+
+    if (!GetFileAttributesExA(g_inipath, GetFileExInfoStandard, &now) ||
+        !CompareFileTime(&now.ftLastWriteTime, &g_ini_time))
+        return;
+    g_ini_time = now.ftLastWriteTime;
+    ReadFov();
+}
+
+typedef void (__stdcall *FocalFn)(float fx, float fy);
+
+/* In place of the game's calls that set the focal lengths. The calls with unit focal lengths (not this camera) are
+ * left alone. */
+static void Scaled(unsigned int function, float fx, float fy)
+{
+    FocalFn volatile f = (FocalFn)function;
+
+    if (fx >= 16.0f) {
+        fx *= g_zoom;
+        fy *= g_zoom;
+    }
+    f(fx, fy);
+}
+
+__attribute__((force_align_arg_pointer))
+static void __stdcall SetFocal(float fx, float fy)
+{
+    Scaled(ADDR_SET_FOCAL, fx, fy);
+}
+
+__attribute__((force_align_arg_pointer))
+static void __stdcall CameraFocal(float fx, float fy)
+{
+    Scaled(ADDR_CAMERA_FOCAL, fx, fy);
+}
+
+/* The sky magnified by g_zoom about the centre of the view, as the 3D is, so that it keeps step with it: it turns
+ * g_zoom times as many pixels for each degree and still goes round once. Drawn here, through the same mask. The
+ * game's middle column of the sky is "source"; it goes to column "centre" of the "columns" drawn from "base". */
+static void DrawSkyZoomed(int x, int source, int y, const unsigned short *image, unsigned short *base, int columns, int centre,
+                          const unsigned char *mask, int stride)
+{
+    int w = GAME_INT(ADDR_SKY_IMAGE_W), h = GAME_INT(ADDR_SKY_IMAGE_H), pitch = GAME_INT(ADDR_2D_PITCH);
+    int rows = GAME_INT(ADDR_SKY_ROWS), view_h = GAME_INT(ADDR_2D_VIEW_H), cy = GAME_INT(ADDR_CENTRE_Y);
+    int total = GAME_INT(ADDR_STAGE_STATE) == 8 ? GAME_INT(ADDR_SKY_ALL_ROWS) : rows;
+    int step = (int)(65536.0f / g_zoom), r, c, u0, under;
+    unsigned short below, above;
+
+    if (w <= 0 || h <= 6)
+        return;
+    y = y < 0 ? 0 : y > h - 6 ? h - 6 : y;
+    if (rows > h - y)
+        rows = h - y;
+    if (rows > 0)
+        rows--;
+    if (total > view_h)
+        total = view_h;
+    if (cy < 0 || cy > view_h)
+        cy = view_h / 2;
+    x %= w;
+    if (x < 0)
+        x += w;
+    under = GAME_INT(ADDR_STAGE_SKY) > 9 && rows > 0;
+    below = under ? image[(y + rows - 1) * w + x] : 0;
+    above = image[x];                /* past the panorama's top, a flat colour: never its top row drawn out */
+    /* the source column, in 65536ths, of the first column drawn */
+    u0 = (int)((unsigned int)(x + source) << 16) - centre * step;
+
+    for (r = 0; r < total; r++) {
+        unsigned short *out = (unsigned short *)((unsigned char *)base + r * pitch);
+        const unsigned int *covered = (const unsigned int *)(mask + r * stride);
+        /* a row of the panorama: zoomed out, rows above and below the ones the game shows are used too */
+        int v = y + cy + (int)((float)(r - cy) / g_zoom);
+        const unsigned short *line = v >= 0 && v < h - 1 ? image + v * w : NULL;
+        unsigned short flat = v < 0 ? above : below;
+        int u = u0;
+
+        for (c = 0; c < columns; c++, u += step) {
+            int column;
+            if (covered[c >> 5] & (1u << (c & 31)))
+                continue;
+            if (!line) {
+                out[c] = flat;
+                continue;
+            }
+            column = (u >> 16) % w;
+            out[c] = line[column < 0 ? column + w : column];
+        }
+    }
+}
+
 /* The sky is a 2560 x 640 panorama all the way round, drawn from a column set by the camera: draw it as wide as the
  * 3D, starting that much to the left, so the sides show what is there. (The game reads on past a row's end into the
  * next row, which continues the panorama a line lower; that holds at any width.) */
@@ -579,22 +840,44 @@ __attribute__((fastcall, force_align_arg_pointer))
 static void SkyHook(int x, int y, const void *image, int flag)
 {
     static int logged;
-    int wide = image == (const void *)ADDR_SKY_IMAGE && GAME_INT(ADDR_MODE_BPP) == 16 && Wide3D();
+    int sky = image == (const void *)ADDR_SKY_IMAGE && GAME_INT(ADDR_MODE_BPP) == 16;
+    int in3d = Wide3D(), wide = sky && in3d;
 
-    g_sky_x = GAME_INT(ADDR_VIEW_X);
-    g_sky_w = GAME_INT(ADDR_2D_VIEW_W);
-    g_mask2d = g_mask + (Wide3D() ? g_dx / 8 : 0);
+    if (g_wide3d) {
+        g_sky_x = GAME_INT(ADDR_VIEW_X);
+        g_sky_w = GAME_INT(ADDR_2D_VIEW_W);
+        g_mask2d = g_mask + (in3d ? g_dx / 8 : 0);
+    }
+    if (wide) {
+        if (*(const volatile int *)image)
+            g_sky_drawn = 1;
+        if (!logged) {
+            logged = 1;
+            Log("sky drawn %d wide from column %d", g_wide_w, x - g_dx);
+        }
+    }
+    /* the 320x240 and interlaced pictures keep the game's sky */
+    if (sky && g_zoom != 1.0f && GAME_INT(ADDR_2D_VIEW_W) <= 640 && GAME_INT(ADDR_MODE_W) == 640 &&
+        !GAME_INT(ADDR_INTERLACE)) {
+        const unsigned short *pixels = *(const unsigned short *const volatile *)image;
+        unsigned char *base = GAME_PTR(unsigned char, ADDR_2D_BASE);
+        int view_x = GAME_INT(ADDR_VIEW_X) - (wide ? g_dx : 0);
+        int columns = wide ? g_wide_w : GAME_INT(ADDR_2D_VIEW_W);
+
+        if (!pixels || !base)
+            return;
+        base += GAME_INT(ADDR_VIEW_Y) * GAME_INT(ADDR_2D_PITCH) + view_x * 2;
+        DrawSkyZoomed(x, wide ? 320 : columns / 2, y, pixels, (unsigned short *)base, columns,
+                      wide ? g_dx + 320 : columns / 2,
+                      g_wide3d ? g_mask : (const unsigned char *)ADDR_GAME_MASK,
+                      g_wide3d ? g_stride : ADDR_SKY_MASK_STRIDE);
+        return;
+    }
     if (wide) {
         g_sky_x -= g_dx;
         g_sky_w = g_wide_w;
         g_mask2d = g_mask;
         x -= g_dx;
-        if (*(const volatile int *)image)
-            g_sky_drawn = 1;
-        if (!logged) {
-            logged = 1;
-            Log("sky drawn %d wide from column %d", g_sky_w, x);
-        }
     }
     g_sky_original(x, y, image, flag);
 }
@@ -997,6 +1280,13 @@ static const unsigned int g_stride_edx[] = {0x4C34D1, 0x4C35EF, 0x4C9E91, 0x4C9E
 static unsigned char *g_cave;
 static int g_cave_used;
 
+static unsigned char *Cave(void)
+{
+    if (!g_cave)
+        g_cave = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    return g_cave;
+}
+
 static unsigned char *CaveJump(unsigned char *c, unsigned int to)
 {
     LONG rel = (LONG)((const unsigned char *)to - (c + 5));
@@ -1013,8 +1303,7 @@ static int Install3D(void)
 
     g_stride = g_wide_w / 8;
     g_mask = VirtualAlloc(NULL, (size_t)g_stride * (VIEW_H + 8), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    g_cave = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
-    if (!g_mask || !g_cave) {
+    if (!g_mask || !Cave()) {
         Log("wide 3D: no memory");
         return 0;
     }
@@ -1096,24 +1385,11 @@ static int Install3D(void)
         n += COUNT(rest);
     }
     {
-        /* the sky: a trampoline to the game's function, its width and x from ours */
-        static const unsigned char entry[6] = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x34};
+        /* the sky's width and x from ours (FUN_00488F70 is entered through SkyHook, see InstallFov) */
         static const unsigned int at[3] = {ADDR_SKY_WIDTH_1, ADDR_SKY_WIDTH_2, ADDR_SKY_VIEW_X};
         static const unsigned int was[3] = {ADDR_2D_VIEW_W, ADDR_2D_VIEW_W, ADDR_VIEW_X};
         const volatile int *now[3] = {&g_sky_w, &g_sky_w, &g_sky_x};
-        unsigned char *c = g_cave + g_cave_used, *start = c;
 
-        memcpy(c, entry, sizeof entry);
-        c = CaveJump(c + sizeof entry, ADDR_SKY_DRAW + sizeof entry);
-        g_cave_used += (int)(c - start);
-        g_sky_original = (SkyFn)(void *)start;
-        p[n].addr = ADDR_SKY_DRAW;
-        p[n].size = 6;
-        memcpy(p[n].expect, entry, sizeof entry);
-        p[n].hook = (const void *)SkyHook;
-        p[n].jump = 1;
-        p[n].what = "sky over the whole width";
-        n++;
         for (i = 0; i < 3; i++, n++) {
             p[n].addr = at[i];
             p[n].size = 5;
@@ -1148,6 +1424,49 @@ static int Install3D(void)
     FlushInstructionCache(GetCurrentProcess(), g_cave, 4096);
     Log("wide 3D: mask row %d bytes at %08X, %d bytes of code caves", g_stride, mask, g_cave_used);
     return Apply(p, n, "wide 3D");
+}
+
+/* FieldOfView: the calls that set the projection, and the sky's function. Apart from the wide screen: it works on the
+ * 4:3 picture too. */
+static void InstallFov(void)
+{
+    static const unsigned int focal[] = {0x44D1DB, 0x43E43D, 0x43E626, 0x441300, 0x4414F2};
+    static const unsigned int camera[] = {0x4056B4, 0x4056CF, 0x48647A, 0x4864DF};
+    static const unsigned char entry[6] = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x34};
+    Patch p[COUNT(focal) + COUNT(camera) + 1];
+    unsigned char *c, *start;
+    int n = 0, i;
+
+    if (!Cave()) {
+        Log("field of view: no memory");
+        return;
+    }
+    memset(p, 0, sizeof p);
+    for (i = 0; i < COUNT(focal) + COUNT(camera); i++, n++) {
+        int set = i < COUNT(focal);
+        unsigned int at = set ? focal[i] : camera[i - COUNT(focal)];
+        LONG rel = (LONG)((set ? ADDR_SET_FOCAL : ADDR_CAMERA_FOCAL) - (at + 5));
+        p[n].addr = at;
+        p[n].size = 5;
+        p[n].expect[0] = 0xE8;
+        memcpy(p[n].expect + 1, &rel, 4);
+        p[n].hook = set ? (const void *)SetFocal : (const void *)CameraFocal;
+        p[n].what = "focal lengths";
+    }
+    c = start = g_cave + g_cave_used;
+    memcpy(c, entry, sizeof entry);
+    c = CaveJump(c + sizeof entry, ADDR_SKY_DRAW + sizeof entry);
+    g_cave_used += (int)(c - start);
+    g_sky_original = (SkyFn)(void *)start;
+    p[n].addr = ADDR_SKY_DRAW;
+    p[n].size = 6;
+    memcpy(p[n].expect, entry, sizeof entry);
+    p[n].hook = (const void *)SkyHook;
+    p[n].jump = 1;
+    p[n].what = "sky";
+    n++;
+    FlushInstructionCache(GetCurrentProcess(), g_cave, 4096);
+    Apply(p, n, "field of view and sky");
 }
 
 static void Install(void)
@@ -1213,6 +1532,8 @@ static void Install(void)
         else
             Log("wide 3D off: the 4:3 picture in the middle");
     }
+    InstallFov();
+    CheckIni();
 }
 
 BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)

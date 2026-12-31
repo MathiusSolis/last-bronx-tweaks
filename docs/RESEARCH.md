@@ -219,6 +219,47 @@ columns once when the copy is taken and leaves them while paused.
 clipping each polygon to the view width, which is W. Whether the state functions that call it choose what to draw by
 view angle has not been established: nothing was changed. Look for objects appearing or vanishing at the sides.
 
+### Field of view (mod 0.6.0)
+
+The wide build is true Hor+: both focal lengths stay as the game sets them, the buffer is wider with the same 480
+rows, and it is shown with square pixels, so the height of view is the game's and nothing is stretched.
+
+Focal lengths reach the projection through FUN_00433A30 (stdcall fx, fy), scaled there by the zoom 0x59B1F4 and the
+screen size. Its callers:
+
+| Call | Focal | Used by |
+| --- | --- | --- |
+| FUN_00415940 (from 4056B4, 4056CF) | camera's own, 192 / tan(angle / 2) in FUN_004055F0 | the fight camera (and replays through it) |
+| FUN_00415940 (from 48647A, 4864DF) | the values kept at 0x20FF920/4 | FUN_00486430 (demo / attract) |
+| 43E43D, 43E626, 441300, 4414F2 | 512 | FUN_0043C280, FUN_0043FB70 (selection and result screens) |
+| 44D1DB | 512 | FUN_0044D130 (a preview view) |
+| 49CC85, 49CDB5 | 1.0 | another projection: left alone |
+
+FUN_00415940 also keeps its arguments (0x5990A0/4) for the trail effects, so the fight camera is scaled before that
+wrapper, not inside FUN_00433A30. Which screen uses which call was read from the code, not observed.
+
+`FieldOfView` scales all of them by one factor, tan(auto / 2) / tan(angle / 2), limited to 0.5 - 2 (34.7 to 102.7
+degrees at 4:3, about 80 to 147 at 32:9). Degrees are nominal: they are the horizontal angle of a camera with the
+game's 512, and the fight camera zooms on its own. The INI is checked about once a second.
+
+The sky does not follow the game's camera zoom (2560 columns are one turn, 407 pixels a radian). With a factor other
+than 1 the mod draws it itself, magnified by the factor about the view's centre column and the projection's centre
+row, through the same mask, so that it keeps step with the 3D and still wraps once a turn. The 320x240 and interlaced
+pictures and the 8-bit modes keep the game's sky.
+
+### Limits of the field of view (mod 0.6.1)
+
+0.6.0 broke the sky when widened a lot (vertical streaks across the top): its own sky drawing stopped at the first row
+the game shows (the panorama row at the top of the game's view) and repeated it, though the image goes on above. From a
+screenshot at factor 0.51 on the first stage the streaks are row 317 of `SKY16_12` (matched against the image). Since
+0.6.1 the rows above and below the game's window are used, and past the image's edges there is a flat colour.
+
+With the factor f, the magnified sky needs 240 * (1/f - 1) rows above the game's first one. The stages' vertical
+offsets (table at 0x51F9E8, +10 to -60) leave at least 240 with a level camera, so f = 0.5 is the widest, which is also
+where the FieldOfView range stops: 4:3 34.7-102.7, 16:9 45.3-118.1, 2560x1080 58.1-131.6, 32:9 79.6-146.6 degrees.
+A camera looking up further than that (not measured) sees the flat colour above the panorama. Only the first stage's
+position was measured in a picture.
+
 ### A taller picture (higher internal resolution), not implemented
 
 Wanted later as a menu option (960x720, 1280x960, 1440x1080, 1920x1080). What it needs besides the above:
