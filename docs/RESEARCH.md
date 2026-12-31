@@ -441,6 +441,30 @@ they are; the trails (FUN_00434C00) have none.
 To verify in the game: the log's "subpixel: N quads noted, M drawn with their remainders, K without" (M should be most
 of N), and that nothing changes but the fighters' edges. The MMX switch 0x1649CE8 has still to be read before stage D.
 
+#### Stage C2 (vertical fractions): studied, not implemented
+
+What the textured filler does (0043A180; 0042D880 has the same shape):
+
+- the four sorted vertices give up to three row segments; row counts, edge reciprocals (0x16E54A0, 1/n by whole n) and
+  the ratios for the texture at the split vertices all come from the **integer** y differences;
+- the span routine (0x43A8F7) takes each row's ends with `fist`, gets the column count as right - left + 1, steps u and
+  v (16.16) from the left value to the right one by 1/count, clips by hand, and reads 16-bit texels through a row offset
+  table (0x172D4A0), skipping 0xFFFF; four loops for the mirrored and rotated cases, chosen from a table (0x59FF70) by
+  how the vertices were sorted.
+
+So an exact vertical rule cannot be had by adjusting the floats it loads, as x was: rows, counts, reciprocals and the
+texture's starting values are all built from whole rows, and two vertices whose exact heights cross inside one pixel
+change the sort and the texture's orientation. A wrong row count writes outside the picture.
+
+Two ways, in order of preference:
+
+1. write both fillers again in C (exact vertices, top-left rule, bounds checked), used only with `Subpixel = on`, and
+   check them against the originals off line by running both on the same made-up quads before the game sees them. It
+   needs the whole setup of each filler decoded first (the u, v of each sorted vertex and the orientation table);
+2. patch the assembly setup: at every edge, slope (xb - xa) / (yb - ya) from the exact values and a start of
+   xa - slope * (ya - rounded ya). Rows stay whole (only the first and last row of an edge keep snapping), but it is
+   some eight x87 sites a filler, each with its own register and stack layout.
+
 ### A taller picture (higher internal resolution), not implemented
 
 Wanted later as a menu option (960x720, 1280x960, 1440x1080, 1920x1080). What it needs besides the above:
