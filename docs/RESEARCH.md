@@ -151,27 +151,28 @@ complete**; shift/lea forms of "row * 80" still have to be audited.
 2D and 3D use separate base pointers, which helps: the 2D code takes the locked surface pointer (copied to
 0x1615E58), the 3D code takes 0x1649CF0. Shifting only the former by (W-640)/2 centres most of the 2D.
 
-### Open question before widening the 3D
+### 16-bit only (decision)
 
-The main loop draws the sorted 3D list with the mask rasterizers (FUN_0043B8E0 / 0043B8F0) only when the mode is
-16-bit (0x4AE3D6); the 8-bit branch (0x4AE462) calls only FUN_004896D0 and FUN_00494FB0. Which routines draw the
-fighters and the stage in 8-bit is not established. It decides what stage 2 has to patch for each mode.
+The fights can run in 8-bit, drawn by another path: the main loop calls the mask rasterizers (FUN_0043B8E0, or
+FUN_0043B8F0 with MMX, at 0x4AE42D / 0x4AE426) only in the 16-bit branch (checked in the code at 0x4AE3D6). Only
+16-bit is supported for the wide picture: with Aspect other than 4:3 the mod holds the game to mode 0 (640x480x16)
+where it takes the mode from its options: 0x41C900, 0x41DA20 (pause menu, F4) and 0x41DD0E (saved settings). The
+game then saves 640x480x16 as its setting.
 
-### Reaching the full screen width (32:9)
+### Stage 2a (mod 0.3.0): presentation through a surface of ours
 
-No 32:9 mode with 480 rows is offered, so the screen mode and the game's buffer have to be separated:
+The screen keeps the desktop size. After the game has made its surfaces, 0x158EA50 gets a system memory surface of
+W x 480 (W = 480 x shape, a multiple of 8: 1704 for 32:9, 1136 for 2560x1080, 856 for 16:9); before each Flip it is
+stretched onto the flip chain's back buffer, keeping its shape. The filtering is DirectDraw's own (Wine filters
+linearly). The surface is released where the game releases its primary (0x41BAF0, 0x41BB10) and on a mode change.
+GDI drawing on the primary uses an anisotropic mapping from 640x480 to the picture's place; the movie window is scaled,
+and since the game never sends MCI_PUT, so is the video's destination. `Presentation = mode` keeps 0.2's wide display
+mode.
 
-- set the desktop mode (3840x1080) and give the game an offscreen surface of about 1707x480 as its back buffer
-  (0x158EA50), stretched to the primary's back buffer (x2.25 both ways) before the Flip;
-- GDI drawing on the primary and the movie window are then scaled, not just moved;
-- the mask rows become 216 bytes, which does not fit the imm8 of `add eax,0x50` / `or eax,0x50`: those instructions
-  move to code caves. Doing that from the start serves 16:9 too.
+### Next
 
-### Plan for the next stages
-
-2. Settle the 8-bit drawing path.
-3. Offscreen presentation (4:3 picture first, so it can be checked on its own).
-4. Mask relocated, row size W/8 rounded up to 4; view width 0x5BF4E0 / 0xB47424 = W; 3D base at the left edge;
-   projection centre and clip rectangle (FUN_00433870) shifted; the 2D composition through the mask (FUN_00488F70)
-   offset by (W-640)/2.
-5. 2D compositing that assumes 640 columns, screen by screen; object culling; polygon list sizes.
+1. Test the presentation.
+2. Mask relocated, row size W/8 rounded up to 4 (216 for 1704: beyond the imm8, so code caves); view width 0x5BF4E0 /
+   0xB47424 = W; 3D base at the left edge; projection centre and clip rectangle (FUN_00433870) shifted; the 2D
+   composition through the mask (FUN_00488F70) offset by (W-640)/2.
+3. 2D compositing that assumes 640 columns, screen by screen; object culling; polygon list sizes.

@@ -10,10 +10,14 @@
  * - With the FPS display on and 35 fps or more, a second limiter drops turns of the loop that come less than 17 ms
  *   apart, which would halve the speed; it is skipped.
  *
- * Wide screen, stage 1 (INI Aspect). Instead of 640x480 the game gets a wide display mode (864x486 for 16:9 and
- * wider, 768x480 for 16:10) and draws its 640x480 picture in the middle of it: the back buffer pointer it is given by
- * Lock is moved, GDI drawing and the movie window are moved with it, and the rest is painted black before each Flip.
- * The game does not draw a wider view yet. 320x240 modes and Aspect = 4:3 are left as they are.
+ * Wide screen (INI Aspect), first part: presentation. The game does not draw a wider view yet; its 4:3 picture is in
+ * the middle of a wider one.
+ * - The game is held to its 640x480 16-bit mode: the 320x240 and 8-bit modes (F4, options) are not used.
+ * - Presentation = buffer (default): the screen keeps the desktop's size; the game gets our own W x 480 surface as its
+ *   back buffer (W from the screen's shape), stretched to the screen before each Flip.
+ * - Presentation = mode: the wide display mode closest in shape (864x486 or 768x480), without a surface of ours.
+ * In both, the pointer Lock gives the game is moved to the middle, GDI drawing and the movie window follow, and the
+ * rest is painted black. Aspect = 4:3 patches none of this.
  *
  * Addresses are of lb.exe (image base 0x400000, no relocations); details in docs/RESEARCH.md.
  */
@@ -21,11 +25,12 @@
 #include <windows.h>
 #include <mmsystem.h>
 #include <ddraw.h>
+#include <digitalv.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 
-#define VERSION "0.2.2"
+#define VERSION "0.3.0"
 #define GAME_RATE 60                 /* logic steps per second the game is made for */
 
 #define ADDR_LOOP_CHECK 0x4AE1B3u    /* main loop, after the messages: cmp [1649D14h], ebp */
@@ -48,6 +53,13 @@
 #define ADDR_PRIMARY    0x158EA48u
 #define ADDR_BACK       0x158EA50u
 #define ADDR_PALETTE    0x158EA54u   /* the palette of the 8-bit modes */
+#define ADDR_MODE_OPTION_1   0x41C900u   /* mov ecx, [59B200h]: the screen mode chosen in the options, being applied */
+#define ADDR_MODE_OPTION_2   0x41DA20u   /* the same, from the pause menu and F4 */
+#define ADDR_MODE_SETTINGS   0x41DD0Eu   /* mov [59B200h], ecx: the mode read from the settings at start */
+#define ADDR_SHUTDOWN        0x41BB10u   /* releases DirectDraw: mov eax, [0B47414h] */
+#define ADDR_DROP_PRIMARY    0x41BAF0u   /* releases the primary surface (before a movie): mov eax, [158EA48h] */
+#define ADDR_MOVIE_ID   0x2129320u   /* MCI device of the AVI being played */
+
 #define ADDR_MODE_W     0x59B1B8u    /* the mode the game asks for */
 #define ADDR_MODE_H     0x59B1BCu
 #define ADDR_MODE_BPP   0x59B1B4u
@@ -58,8 +70,14 @@
 static char g_logpath[MAX_PATH];
 
 static char g_inipath[MAX_PATH];
-static int g_wide_w, g_wide_h;       /* the wide mode asked for instead of 640x480; 0 = picture left alone */
-static int g_dx, g_dy;               /* where the game's 640x480 sits in the current mode (0 outside a wide one) */
+static int g_wide_w, g_wide_h;       /* size of the wide picture the game draws into; 0 = picture left alone */
+static int g_buffered;               /* INI Presentation = buffer: that picture is a surface of ours */
+static int g_screen_w, g_screen_h;   /* the desktop, and the mode set in that case */
+static int g_frame_w, g_frame_h;     /* size of the surface the game draws into now */
+static int g_dx, g_dy;               /* where the game's 640x480 sits in it */
+static int g_present;                /* the screen is in our mode: our surface is to be used */
+static IDirectDrawSurface *g_own, *g_real;   /* our back buffer, and the flip chain's it stands in for */
+static RECT g_dest;                  /* where our surface goes on the screen */
 static int g_mark;                   /* INI MarkWideArea: paint the unused area blue */
 
 static void Log(const char *fmt, ...)
@@ -193,15 +211,29 @@ static LONG WINAPI CrashReport(EXCEPTION_POINTERS *e)
 typedef HRESULT (WINAPI *GetDCFn)(IDirectDrawSurface *, HDC *);
 static struct { IDirectDrawSurfaceVtbl *vtbl; GetDCFn real; } g_dc[2];
 
-/* GDI text and boxes on the back buffer and on the screen start where the game's picture does. */
+/* GDI text and boxes on the back buffer and on the screen go where the game's picture is. */
 __attribute__((force_align_arg_pointer))
 static HRESULT WINAPI GetDCHook(IDirectDrawSurface *surface, HDC *dc)
 {
     GetDCFn real = surface->lpVtbl == g_dc[0].vtbl ? g_dc[0].real : g_dc[1].real;
     HRESULT hr = real(surface, dc);
-    if (SUCCEEDED(hr) && (surface == GAME_PTR(IDirectDrawSurface, ADDR_BACK) ||
-                          surface == GAME_PTR(IDirectDrawSurface, ADDR_PRIMARY)))
-        SetViewportOrgEx(*dc, g_dx, g_dy, NULL);
+    int primary;
+
+    if (FAILED(hr))
+        return hr;
+    primary = surface == GAME_PTR(IDirectDrawSurface, ADDR_PRIMARY);
+    if (primary && g_own) {
+        /* the screen itself: the game's 640x480 coordinates are scaled onto its place in the stretched picture */
+        int w = g_dest.right - g_dest.left, h = g_dest.bottom - g_dest.top;
+        SetMapMode(*dc, MM_ANISOTROPIC);
+        SetWindowExtEx(*dc, 640, 480, NULL);
+        SetViewportExtEx(*dc, MulDiv(640, w, g_frame_w), MulDiv(480, h, g_frame_h), NULL);
+        SetViewportOrgEx(*dc, g_dest.left + MulDiv(g_dx, w, g_frame_w), g_dest.top, NULL);
+    } else {
+        int game = primary || surface == GAME_PTR(IDirectDrawSurface, ADDR_BACK);
+        SetMapMode(*dc, MM_TEXT);
+        SetViewportOrgEx(*dc, game ? g_dx : 0, game ? g_dy : 0, NULL);
+    }
     return hr;
 }
 
@@ -284,10 +316,84 @@ static void FillAround(void)
         colour = PaletteColour(g_mark);
     else
         colour = g_mark ? 0x001F : 0;
-    Fill(back, 0, 0, g_wide_w, g_dy, colour);
-    Fill(back, 0, g_dy + 480, g_wide_w, g_wide_h, colour);
+    Fill(back, 0, 0, g_frame_w, g_dy, colour);
+    Fill(back, 0, g_dy + 480, g_frame_w, g_frame_h, colour);
     Fill(back, 0, g_dy, g_dx, g_dy + 480, colour);
-    Fill(back, g_dx + 640, g_dy, g_wide_w, g_dy + 480, colour);
+    Fill(back, g_dx + 640, g_dy, g_frame_w, g_dy + 480, colour);
+}
+
+/* Gives the game its own back buffer back and frees ours. */
+__attribute__((used, force_align_arg_pointer))
+static void __cdecl ReleaseOwn(void)
+{
+    if (!g_own)
+        return;
+    if (GAME_PTR(IDirectDrawSurface, ADDR_BACK) == g_own)
+        *(IDirectDrawSurface *volatile *)ADDR_BACK = g_real;
+    IDirectDrawSurface_Release(g_own);
+    g_own = g_real = NULL;
+    Log("own surface released");
+}
+
+/* Makes our surface and puts it where the game keeps its back buffer. */
+static void CreateOwn(void)
+{
+    IDirectDraw *dd = GAME_PTR(IDirectDraw, ADDR_DDRAW);
+    DDSURFACEDESC d;
+    HRESULT hr;
+    int w, h;
+
+    memset(&d, 0, sizeof d);
+    d.dwSize = sizeof d;
+    d.dwFlags = DDSD_CAPS | DDSD_WIDTH | DDSD_HEIGHT;
+    d.ddsCaps.dwCaps = DDSCAPS_OFFSCREENPLAIN | DDSCAPS_SYSTEMMEMORY;   /* drawn by the CPU */
+    d.dwWidth = g_wide_w;
+    d.dwHeight = g_wide_h;
+    hr = IDirectDraw_CreateSurface(dd, &d, &g_own, NULL);
+    if (FAILED(hr)) {
+        g_own = NULL;
+        g_present = 0;
+        g_frame_w = g_screen_w;
+        g_frame_h = g_screen_h;
+        g_dx = (g_screen_w - 640) / 2;
+        g_dy = (g_screen_h - 480) / 2;
+        Log("own %dx%d surface failed (%08lX): the picture is centred unscaled", g_wide_w, g_wide_h, hr);
+        return;
+    }
+    g_real = GAME_PTR(IDirectDrawSurface, ADDR_BACK);
+    *(IDirectDrawSurface *volatile *)ADDR_BACK = g_own;
+
+    /* as large as fits the screen with its shape kept; a few pixels of difference fill it */
+    w = MulDiv(g_screen_h, g_wide_w, g_wide_h);
+    h = g_screen_h;
+    if (w > g_screen_w + g_screen_w / 100) {
+        w = g_screen_w;
+        h = MulDiv(g_screen_w, g_wide_h, g_wide_w);
+    } else if (w > g_screen_w - g_screen_w / 100) {
+        w = g_screen_w;
+    }
+    SetRect(&g_dest, (g_screen_w - w) / 2, (g_screen_h - h) / 2, (g_screen_w - w) / 2 + w,
+            (g_screen_h - h) / 2 + h);
+    Log("own %dx%d surface, shown at %ld,%ld %dx%d", g_wide_w, g_wide_h, g_dest.left, g_dest.top, w, h);
+}
+
+/* Our surface stretched onto the flip chain's back buffer, which the game then flips. */
+static void Stretch(void)
+{
+    static int failures;
+    HRESULT hr;
+
+    if (!g_own || GAME_PTR(IDirectDrawSurface, ADDR_BACK) != g_own)
+        return;
+    Fill(g_real, 0, 0, g_screen_w, g_dest.top, 0);
+    Fill(g_real, 0, g_dest.bottom, g_screen_w, g_screen_h, 0);
+    Fill(g_real, 0, g_dest.top, g_dest.left, g_dest.bottom, 0);
+    Fill(g_real, g_dest.right, g_dest.top, g_screen_w, g_dest.bottom, 0);
+    hr = IDirectDrawSurface_Blt(g_real, &g_dest, g_own, NULL, DDBLT_WAIT, NULL);
+    if (FAILED(hr) && failures < 5) {
+        failures++;
+        Log("stretching to the screen failed (%08lX)", hr);
+    }
 }
 
 /* In place of the game's SetDisplayMode call. */
@@ -298,23 +404,32 @@ static HRESULT __cdecl SetMode(void)
     int w = GAME_INT(ADDR_MODE_W), h = GAME_INT(ADDR_MODE_H), bpp = GAME_INT(ADDR_MODE_BPP);
     HRESULT hr;
 
+    ReleaseOwn();                    /* the game has released its primary surface by now */
+    g_present = 0;
     g_dx = g_dy = 0;
-    if (w == 640 && h == 480) {
-        hr = IDirectDraw_SetDisplayMode(dd, g_wide_w, g_wide_h, bpp);
+    g_frame_w = w;
+    g_frame_h = h;
+    if (w == 640 && h == 480 && bpp == 16) {
+        int mw = g_buffered ? g_screen_w : g_wide_w, mh = g_buffered ? g_screen_h : g_wide_h;
+        hr = IDirectDraw_SetDisplayMode(dd, mw, mh, bpp);
         if (SUCCEEDED(hr)) {
+            g_present = g_buffered;
+            g_frame_w = g_wide_w;
+            g_frame_h = g_wide_h;
             g_dx = (g_wide_w - 640) / 2;
             g_dy = (g_wide_h - 480) / 2;
-            Log("display mode %dx%dx%d, the game's picture at %d,%d", g_wide_w, g_wide_h, bpp, g_dx, g_dy);
+            Log("display mode %dx%dx%d, the game's picture at %d,%d of %dx%d", mw, mh, bpp, g_dx, g_dy, g_wide_w,
+                g_wide_h);
             return hr;
         }
-        Log("display mode %dx%dx%d refused (%08lX), using the game's", g_wide_w, g_wide_h, bpp, hr);
+        Log("display mode %dx%dx%d refused (%08lX), using the game's", mw, mh, bpp, hr);
     }
     hr = IDirectDraw_SetDisplayMode(dd, w, h, bpp);
     Log("display mode %dx%dx%d as the game asks (%08lX)", w, h, bpp, hr);
     return hr;
 }
 
-/* The surfaces of a new mode exist: hook their GDI access and blank both buffers. */
+/* The surfaces of a new mode exist: give the game ours, hook GDI access and blank the flip chain. */
 __attribute__((force_align_arg_pointer))
 static int __cdecl SurfacesReady(void)
 {
@@ -324,8 +439,13 @@ static int __cdecl SurfacesReady(void)
     Log("surfaces ready");
     HookGetDC(GAME_PTR(IDirectDrawSurface, ADDR_BACK));
     HookGetDC(primary);
+    if (g_present)
+        CreateOwn();
+    if (g_own)
+        Fill(g_own, 0, 0, g_wide_w, g_wide_h, 0);
     for (i = 0; i < 2 && primary; i++) {
         FillAround();
+        Stretch();
         IDirectDrawSurface_Flip(primary, NULL, DDFLIP_WAIT);
     }
     Log("buffers blanked");
@@ -364,6 +484,7 @@ static void __cdecl BeforeFlip(void)
         Log("first frame presented");
     }
     FillAround();
+    Stretch();
 }
 
 __attribute__((naked)) static void PresentHook(void)
@@ -375,11 +496,73 @@ __attribute__((naked)) static void PresentHook(void)
             "ret" : : "i"(BeforeFlip));
 }
 
-/* The AVI window moves with the picture. */
+__attribute__((naked)) static void ShutdownHook(void)
+{
+    __asm__("pushal\n\t"
+            "call %P0\n\t"
+            "popal\n\t"
+            "movl 0xB47414, %%eax\n\t"
+            "ret" : : "i"(ReleaseOwn));
+}
+
+__attribute__((naked)) static void DropPrimaryHook(void)
+{
+    __asm__("pushal\n\t"
+            "call %P0\n\t"
+            "popal\n\t"
+            "movl 0x158EA48, %%eax\n\t"
+            "ret" : : "i"(ReleaseOwn));
+}
+
+/* Where the game takes the mode from its options: always 0 (640x480, 16 bit). Only mov, so that the flags stay: the
+ * game tests them after the third place. */
+__attribute__((naked)) static void ModeRead(void)
+{
+    __asm__("movl $0, %ecx\n\t"
+            "movl %ecx, 0x59B200\n\t"
+            "ret");
+}
+
+/* The AVI is drawn at its own size in the window's corner: scale that with the picture, once. */
+static void ScaleMovie(int w, int frame_w)
+{
+    MCIDEVICEID id = *(const volatile unsigned int *)ADDR_MOVIE_ID;
+    MCI_DGV_RECT_PARMS source, shown;
+    MCIERROR error;
+
+    memset(&source, 0, sizeof source);
+    memset(&shown, 0, sizeof shown);
+    if (!id || mciSendCommandA(id, MCI_WHERE, MCI_DGV_WHERE_SOURCE, (DWORD_PTR)&source) ||
+        mciSendCommandA(id, MCI_WHERE, MCI_DGV_WHERE_DESTINATION, (DWORD_PTR)&shown)) {
+        Log("movie: size not read, picture left at its own");
+        return;
+    }
+    Log("movie: video %ld,%ld,%ld,%ld shown at %ld,%ld,%ld,%ld", source.rc.left, source.rc.top, source.rc.right,
+        source.rc.bottom, shown.rc.left, shown.rc.top, shown.rc.right, shown.rc.bottom);
+    if (memcmp(&source.rc, &shown.rc, sizeof source.rc))
+        return;                      /* already scaled, or the player does it itself */
+    shown.rc.left = MulDiv(source.rc.left, w, frame_w);
+    shown.rc.top = MulDiv(source.rc.top, w, frame_w);
+    shown.rc.right = MulDiv(source.rc.right, w, frame_w);
+    shown.rc.bottom = MulDiv(source.rc.bottom, w, frame_w);
+    error = mciSendCommandA(id, MCI_PUT, MCI_DGV_PUT_DESTINATION | MCI_DGV_RECT, (DWORD_PTR)&shown);
+    if (error)
+        Log("movie: not scaled (MCI error %lu)", error);
+}
+
+/* The AVI window goes where the picture is. */
 __attribute__((force_align_arg_pointer))
 static BOOL WINAPI MovieMove(HWND window, int x, int y, int w, int h, BOOL repaint)
 {
-    return MoveWindow(window, x + g_dx, y + g_dy, w, h, repaint);
+    int dw = g_dest.right - g_dest.left;
+    BOOL ok;
+
+    if (!g_present)                  /* our surface may be released already: the screen is what counts */
+        return MoveWindow(window, x + g_dx, y + g_dy, w, h, repaint);
+    ok = MoveWindow(window, g_dest.left + MulDiv(x + g_dx, dw, g_frame_w), g_dest.top + MulDiv(y, dw, g_frame_w),
+                    MulDiv(w, dw, g_frame_w), MulDiv(h, dw, g_frame_w), repaint);
+    ScaleMovie(dw, g_frame_w);
+    return ok;
 }
 
 /* INI Aspect: auto (the screen's shape), 4:3, w:h or a number. Chooses the mode, or none for 4:3. */
@@ -399,18 +582,25 @@ static void ReadAspect(void)
         shape = h > 0 ? (float)w / (float)h : 4.0f / 3.0f;
         Log("Aspect %s: screen %d x %d", text, w, h);
     }
-    if (shape >= 1.7f) {
-        g_wide_w = 864;
-        g_wide_h = 486;
-    } else if (shape >= 1.5f) {
-        g_wide_w = 768;
+    GetPrivateProfileStringA("LastBronxTweaks", "Presentation", "buffer", text, sizeof text, g_inipath);
+    g_buffered = lstrcmpiA(text, "mode") != 0;
+    g_screen_w = GetSystemMetrics(SM_CXSCREEN);
+    g_screen_h = GetSystemMetrics(SM_CYSCREEN);
+    if (shape >= 1.5f && g_buffered && g_screen_w >= 640 && g_screen_h >= 480) {
+        g_wide_w = ((int)(480.0f * shape / 8.0f + 0.5f)) * 8;
+        if (g_wide_w > 1920)
+            g_wide_w = 1920;
         g_wide_h = 480;
-    }
-    if (g_wide_w)
-        Log("shape %.3f: wide screen stage 1, mode %dx%d%s", shape, g_wide_w, g_wide_h,
-            shape > 1.8f ? " (wider screens get 16:9 for now)" : "");
-    else
+        Log("shape %.3f: wide screen, %dx%d picture on a %dx%d screen", shape, g_wide_w, g_wide_h, g_screen_w,
+            g_screen_h);
+    } else if (shape >= 1.5f) {
+        g_buffered = 0;
+        g_wide_w = shape >= 1.7f ? 864 : 768;
+        g_wide_h = shape >= 1.7f ? 486 : 480;
+        Log("shape %.3f: wide screen, display mode %dx%d", shape, g_wide_w, g_wide_h);
+    } else {
         Log("shape %.3f: picture left as the game draws it", shape);
+    }
 }
 
 /* Each patch: the bytes expected there ("size" of them). If "hook" is set they become a call to it, padded with
@@ -479,6 +669,21 @@ static void Install(void)
         {ADDR_OWN_TIMING, 2, {0x7D, 0x58}, NULL, {0x90, 0x90}, 2, "the game's own millisecond limiter off"},
     };
     const Patch wide[] = {
+        {ADDR_DROP_PRIMARY, 5,
+         {0xA1, 0x48, 0xEA, 0x58, 0x01},
+         (const void *)DropPrimaryHook, {0}, 0, "own surface released with the primary"},
+        {ADDR_MODE_OPTION_1, 6,
+         {0x8B, 0x0D, 0x00, 0xB2, 0x59, 0x00},
+         (const void *)ModeRead, {0}, 0, "640x480x16 only (options)"},
+        {ADDR_MODE_OPTION_2, 6,
+         {0x8B, 0x0D, 0x00, 0xB2, 0x59, 0x00},
+         (const void *)ModeRead, {0}, 0, "640x480x16 only (pause menu, F4)"},
+        {ADDR_MODE_SETTINGS, 6,
+         {0x89, 0x0D, 0x00, 0xB2, 0x59, 0x00},
+         (const void *)ModeRead, {0}, 0, "640x480x16 only (saved settings)"},
+        {ADDR_SHUTDOWN, 5,
+         {0xA1, 0x14, 0x74, 0xB4, 0x00},
+         (const void *)ShutdownHook, {0}, 0, "own surface released with DirectDraw"},
         {ADDR_SET_MODE_START, 32,
          {0x8B, 0x0D, 0xB4, 0xB1, 0x59, 0x00, 0xA1, 0x44, 0xEA, 0x58, 0x01, 0x51, 0x8B, 0x0D, 0xBC, 0xB1, 0x59, 0x00, 0x8B, 0x10, 0x51, 0x8B, 0x0D, 0xB8, 0xB1, 0x59, 0x00, 0x51, 0x50, 0xFF, 0x52, 0x54},
          (const void *)SetMode, {0}, 0, "wide mode at start"},
