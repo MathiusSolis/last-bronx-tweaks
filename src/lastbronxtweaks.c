@@ -22,6 +22,8 @@
  * rest is painted black. Aspect = 4:3 patches none of this.
  * - FieldOfView: the focal lengths the game hands its projection are scaled, and the sky panorama with them. The INI
  *   is read again when it changes.
+ * - FrameRate: more frames than the game's 60 steps a second, in fights, by drawing each step's scene again with its
+ *   matrices part of the way from the step before. See "interpolation" below.
  *
  * Addresses are of lb.exe (image base 0x400000, no relocations); details in docs/RESEARCH.md.
  */
@@ -35,7 +37,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#define VERSION "0.6.1"
+#define VERSION "0.7.3"
 #define SECTION "LastBronxTweaks"
 #define INI_MAX 32768
 #define GAME_RATE 60                 /* logic steps per second the game is made for */
@@ -87,6 +89,7 @@
 #define ADDR_CLIP_X1         0x59FEB8u
 #define ADDR_CENTRE_X        0xB479D0u
 #define ADDR_CENTRE_XF       0x59FEC0u
+#define ADDR_GUARD_RIGHT     0xB23120u   /* int 1151: right edge the sorted list's polygons must be inside */
 #define VIEW_H               480         /* rows of the game's picture */
 /* the sky and the pause screen */
 #define ADDR_SKY_DRAW        0x488F70u   /* draws the sky panorama through the mask (fastcall x, y; image, flag) */
@@ -168,6 +171,213 @@ static void Log(const char *fmt, ...)
 
 static void CheckIni(void);
 
+/* ---- interpolation (INI FrameRate) ----
+ *
+ * The game draws as it runs its step: the step's code hands each mesh to FUN_004B5370 (FUN_004B78C0 for trails) with
+ * the model-view matrix and projection in a block of globals, which projects, clips and files its polygons; the main
+ * loop then rasterizes them, with the 2D, and flips. So an in-between picture can be drawn without running any game
+ * logic: the calls of each step are recorded, and replayed with their matrices part of the way from the step before,
+ * then the game's own drawing functions are called again. Meshes are matched between the two steps by their address and
+ * order. Nothing the game keeps is changed: what the drawing consumes is saved and put back.
+ *
+ * Pacing: a step's frames are spread over its 1/60 s; frame "alpha" shows the pose between the step before (0) and the
+ * step (1) at alpha of that time, so what is on screen runs up to one step behind. Only fights (and replays and demos,
+ * which run FUN_00443460); menus, pause, movies and camera cuts show the game's own frames. */
+
+#define CAMERA_EYE   0x2124D18u  /* three floats; the fight camera's look-at point follows */
+#define CAMERA_AT    0x2124D24u
+#define STATE_AT     0xB478F0u   /* matrices (B478F0 for trails, B47920 for meshes), centre, focal lengths, light */
+#define STATE_SIZE   0xF0
+#define LENS_AT      0x59FEC0u   /* the centre and focal lengths the sorted list's projection uses */
+#define LENS_SIZE    24
+#define MAX_DRAWS    4096
+#define STACK_COPY   1024        /* floats kept of a mesh that lives on the stack */
+#define ARENA        (768 * 1024)/* dwords a step: vertex, face and attribute arrays kept */
+#define MAX_FACES    4096
+#define MAX_VERTICES 8192
+
+/* What draws: a mesh (FUN_004B5370), a trail (FUN_004B78C0), a mesh of the sorted list (FUN_00495320: the fighters),
+ * a trail of that list (FUN_00496BA0), the stage's animated pieces of that list (FUN_00496B40). */
+enum { MESH, TRAIL, SORTED, SORTED_TRAIL, SORTED_STAGE, KINDS };
+
+typedef struct {
+    unsigned char kind, flush, used;
+    unsigned int args[17];
+    unsigned char state[STATE_SIZE];
+    unsigned char lens[LENS_SIZE];
+    unsigned int layer, flag;            /* 0x164CA64, 0x1630780 */
+    unsigned int texture[2];             /* 0x164BE0C, 0x164BE10: whose textures the list's polygons take */
+    int faces, attributes;               /* SORTED: copies of the face and attribute arrays in the arena */
+    unsigned int mesh[5];                /* SORTED: its description {vertices, count, faces, count, attributes} */
+    int vertices, nv;                    /* its vertex array (or a trail's 4 points) in the arena, x y z each */
+} Draw;
+
+static Draw g_draws[2][MAX_DRAWS];
+static int g_count[2], g_cur;
+static unsigned int g_draws_turn[2];
+static float g_arena[2][ARENA];
+static int g_arena_used, g_arena_over;       /* an array did not fit this step */
+static unsigned int g_pool_seen;
+static unsigned int g_turn;
+static LONGLONG g_turn_start, g_qpc_freq;
+static volatile unsigned char g_fight;      /* this turn drew a fight's scene */
+static int g_rate = GAME_RATE;               /* INI FrameRate */
+static int g_interp_ok;                      /* the hooks are in */
+static unsigned int g_tramp[KINDS];
+
+/* Why a picture got no frame before it. */
+enum { NOT_DRAWN, PAUSED, NO_STEP_BEFORE, FEW_DRAWS, UNPAIRED, JUMPED_AWAY, LATE, FULL, REASONS };
+
+/* Measurements, written to the log every 10 s of fighting. */
+static struct {
+    int kept[KINDS], paired[KINDS], jumped[KINDS], moved[KINDS];   /* per draw, over the steps tweened */
+    double matrix[KINDS], matrix_most[KINDS], points[KINDS], points_most[KINDS], replayed[KINDS];
+    int steps, still, in_between, at_one;
+    int pictures, outside_fight, skipped[REASONS];
+    double alpha_sum, alpha_low, alpha_high;
+    int gaps[8];
+    double gap_sum, gap_low, gap_high;
+    int gap_n;
+    double step_sum, step_low, step_high;     /* the step's own picture: Flip relative to the step's end, ms */
+    int step_n;
+    double ready_sum, ready_high;            /* from the step's start to its picture being drawn, ms */
+    int ready_n;
+    LONGLONG last_flip;
+    int last_what;
+    double last_in_turn, camera_move, camera_turn, present_sum, present_high;
+    int camera_cuts, long_gaps, presents, sprites, sprite_steps;
+} g_stat;
+static float g_camera[2][6];              /* eye and look-at point of the last two steps drawn */
+
+/* what the game's drawing consumes, as it was before the step was drawn */
+static const unsigned int g_saved_at[] = {0x161A9CC, 0x161A9AC, 0x1615E70, 0x161A978, 0x16062F8, 0x16062FC, 0x1615E68,
+                                         0x164CA60};      /* the last: FUN_00494FB0 empties its list */
+#define SAVED (int)(sizeof g_saved_at / sizeof g_saved_at[0])
+static unsigned int g_before[SAVED], g_before_prev[SAVED];
+static unsigned int g_before_turn, g_before_prev_turn;
+static int g_snapped;
+
+static void TurnStarts(LONGLONG now, LONGLONG freq)
+{
+    g_turn++;
+    g_turn_start = now;
+    g_qpc_freq = freq;
+    g_fight = 0;
+    g_snapped = 0;
+    if (g_count[g_cur])
+        g_cur ^= 1;
+    g_arena_used = 0;
+    g_arena_over = 0;
+    g_count[g_cur] = 0;
+    g_pool_seen = *(const volatile unsigned int *)0xB47C74;
+}
+
+/* Room in this step's arena for "n" floats; -1 if it is full. */
+static int Keep(const void *from, int n)
+{
+    int at = g_arena_used;
+
+    if (n < 0 || at + n > ARENA) {
+        g_arena_over = 1;
+        return -1;
+    }
+    if (from)
+        memcpy(g_arena[g_cur] + at, from, n * sizeof(float));
+    g_arena_used += n;
+    return at;
+}
+
+/* Keeps one drawing call with everything it reads that changes. "regs" is the pushal block at the function's entry:
+ * edi esi ebp esp ebx edx ecx eax, then the return address and the stack arguments. */
+__attribute__((used, force_align_arg_pointer))
+static void __cdecl Record(int kind, const unsigned int *regs)
+{
+    Draw *d;
+    unsigned int pool, mesh;
+    const unsigned int *stack = regs + 9;
+    NT_TIB *tib;
+    int i;
+
+    if (g_rate <= GAME_RATE || g_count[g_cur] >= MAX_DRAWS)
+        return;
+    d = &g_draws[g_cur][g_count[g_cur]++];
+    g_draws_turn[g_cur] = g_turn;
+    d->kind = (unsigned char)kind;
+    pool = *(const volatile unsigned int *)0xB47C74;    /* the polygons filed were moved to the draw list: a layer */
+    d->flush = pool != g_pool_seen;
+    g_pool_seen = pool;
+    d->nv = 0;
+    d->vertices = -1;
+    d->faces = d->attributes = -1;
+    memset(d->args, 0, sizeof d->args);
+    memcpy(d->state, (const void *)STATE_AT, STATE_SIZE);
+    memcpy(d->lens, (const void *)LENS_AT, LENS_SIZE);
+    d->layer = *(const volatile unsigned int *)0x164CA64;
+    d->flag = *(const volatile unsigned int *)0x1630780;
+    d->texture[0] = *(const volatile unsigned int *)0x164BE0C;
+    d->texture[1] = *(const volatile unsigned int *)0x164BE10;
+    switch (kind) {
+    case MESH:
+        memcpy(d->args, stack, 3 * sizeof *stack);
+        mesh = d->args[2];
+        tib = (NT_TIB *)NtCurrentTeb();
+        if (mesh >= (unsigned int)&mesh && mesh < (unsigned int)tib->StackBase) {   /* a local array */
+            unsigned int n = ((unsigned int)tib->StackBase - mesh) / 4;
+            int at = Keep((const void *)mesh, n > STACK_COPY ? STACK_COPY : (int)n);
+            if (at >= 0)
+                d->args[2] = (unsigned int)(g_arena[g_cur] + at);
+        }
+        break;
+    case TRAIL:
+        memcpy(d->args, stack, 17 * sizeof *stack);
+        break;
+    case SORTED:
+        d->args[0] = regs[6];            /* ecx: the mesh's description */
+        if (regs[6]) {
+            memcpy(d->mesh, (const void *)regs[6], sizeof d->mesh);
+            if ((int)d->mesh[1] > 0 && d->mesh[1] <= MAX_VERTICES) {
+                d->vertices = Keep((const void *)d->mesh[0], d->mesh[1] * 3);
+                d->nv = d->vertices < 0 ? 0 : (int)d->mesh[1];
+            }
+            if ((int)d->mesh[3] > 0 && d->mesh[3] <= MAX_FACES) {   /* 7 dwords a face, 8 of attributes */
+                d->faces = Keep((const void *)d->mesh[2], d->mesh[3] * 7);
+                d->attributes = Keep((const void *)d->mesh[4], d->mesh[3] * 8);
+            }
+        }
+        break;
+    case SORTED_TRAIL:
+        d->args[0] = regs[6];
+        d->args[1] = regs[5];
+        for (i = 0; i < 3; i++)
+            d->args[2 + i] = stack[i];
+        d->vertices = Keep(NULL, 12);    /* the four points, passed by address */
+        if (d->vertices >= 0) {
+            d->nv = 4;
+            for (i = 0; i < 4; i++)
+                memcpy(g_arena[g_cur] + d->vertices + 3 * i, (const void *)d->args[1 + i], 3 * sizeof(float));
+        }
+        break;
+    }
+}
+
+#define RECORD_HOOK(name, kind) \
+    __attribute__((naked)) static void name(void) \
+    { \
+        __asm__("pushal\n\t" \
+                "pushl %%esp\n\t" \
+                "pushl %1\n\t" \
+                "call %P0\n\t" \
+                "addl $8, %%esp\n\t" \
+                "popal\n\t" \
+                "jmp *%2" : : "i"(Record), "i"(kind), "m"(g_tramp[kind])); \
+    }
+
+RECORD_HOOK(RecordMesh, MESH)
+RECORD_HOOK(RecordTrail, TRAIL)
+RECORD_HOOK(RecordSorted, SORTED)
+RECORD_HOOK(RecordSortedTrail, SORTED_TRAIL)
+RECORD_HOOK(RecordSortedStage, SORTED_STAGE)
+
 /* Called once per turn of the main loop: waits until this turn is due. The schedule is kept on the performance counter
  * with the division's remainder carried over, so it does not drift; a turn that is late by up to one frame is made up
  * by the next one, a longer stall (loading, a dragged window) starts the schedule again. */
@@ -202,6 +412,7 @@ static void __cdecl FrameLimit(void)
             YieldProcessor();
         QueryPerformanceCounter(&t);
     }
+    TurnStarts(due, freq);           /* the turn's scheduled start: its frames are spread from it */
     due += step;
     rest += freq % GAME_RATE;
     if (rest >= GAME_RATE) {
@@ -737,6 +948,8 @@ static void ReadFov(void)
 }
 
 /* Once a second: a changed INI is read again. */
+static void ReadRate(void);
+
 static void CheckIni(void)
 {
     WIN32_FILE_ATTRIBUTE_DATA now;
@@ -746,6 +959,7 @@ static void CheckIni(void)
         return;
     g_ini_time = now.ftLastWriteTime;
     ReadFov();
+    ReadRate();
 }
 
 typedef void (__stdcall *FocalFn)(float fx, float fy);
@@ -1003,6 +1217,18 @@ static int __cdecl Locked(DDSURFACEDESC *d)
         Log("first lock: %lux%lu, pitch %ld, picture at %d,%d", d->dwWidth, d->dwHeight, d->lPitch, g_dx, g_dy);
     }
     SetView3D();
+    if (!g_snapped && g_count[g_cur] && g_draws_turn[g_cur] == g_turn) {   /* the first lock after the step */
+        int i;
+        g_snapped = 1;
+        memcpy(g_before_prev, g_before, sizeof g_before);
+        g_before_prev_turn = g_before_turn;
+        for (i = 0; i < SAVED; i++)
+            g_before[i] = *(const volatile unsigned int *)g_saved_at[i];
+        g_before_turn = g_turn;
+        memcpy(g_camera[0], g_camera[1], sizeof g_camera[0]);
+        memcpy(g_camera[1], (const void *)CAMERA_EYE, 12);
+        memcpy(g_camera[1] + 3, (const void *)CAMERA_AT, 12);
+    }
     d->lpSurface = (char *)d->lpSurface + g_dy * d->lPitch + g_dx * (GAME_INT(ADDR_MODE_BPP) / 8);
     return 1;
 }
@@ -1015,6 +1241,679 @@ __attribute__((naked)) static void LockedHook(void)
             "ret" : : "i"(Locked));
 }
 
+/* Calls a function of the game that need not keep any register, and leaves the FPU free after its MMX. */
+__attribute__((naked)) static void __cdecl Call(unsigned int function __attribute__((unused)), unsigned int ecx __attribute__((unused)))
+{
+    __asm__("pushal\n\t"
+            "movl 36(%esp), %eax\n\t"
+            "movl 40(%esp), %ecx\n\t"
+            "cld\n\t"
+            "call *%eax\n\t"
+            "popal\n\t"
+            "emms\n\t"
+            "ret");
+}
+
+/* FUN_0041C160(cl, dl, third): the background colour fill. */
+__attribute__((naked)) static void __cdecl CallFill(unsigned int cl __attribute__((unused)), unsigned int dl __attribute__((unused)),
+                             unsigned int third __attribute__((unused)))
+{
+    __asm__("pushal\n\t"
+            "movl 36(%esp), %ecx\n\t"
+            "movl 40(%esp), %edx\n\t"
+            "pushl 44(%esp)\n\t"
+            "movl $0x41C160, %eax\n\t"
+            "call *%eax\n\t"
+            "popal\n\t"
+            "ret");
+}
+
+/* Whether two draws are the same thing: the same kind and object and, for a mesh of the sorted list, the same sizes and
+ * textures (which tell the fighters apart). Array addresses are not compared: they may differ from step to step. */
+static int Same(const Draw *a, const Draw *b)
+{
+    if (a->kind != b->kind || a->nv != b->nv)
+        return 0;
+    if (a->kind == MESH)
+        return a->args[2] == b->args[2] && a->args[0] == b->args[0];
+    if (a->kind == TRAIL)
+        return a->args[8] == b->args[8] && a->args[0] == b->args[0];
+    if (a->kind == SORTED && a->args[0])
+        return a->args[0] == b->args[0] && a->mesh[3] == b->mesh[3] && a->texture[0] == b->texture[0] &&
+               a->texture[1] == b->texture[1];
+    return a->args[0] == b->args[0];
+}
+
+/* The draw of prev that is the same thing as cur, taken in order. */
+static int Match(const Draw *cur, Draw *prev, int count, int *cursor)
+{
+    int i, j;
+
+    for (i = 0; i < count; i++) {
+        j = (*cursor + i) % count;
+        if (!prev[j].used && Same(cur, &prev[j])) {
+            prev[j].used = 1;
+            *cursor = j + 1;
+            return j;
+        }
+    }
+    return -1;
+}
+
+/* Where the draw's matrix is in its saved state: 9 rotation floats, then the translation. */
+static int MatrixAt(const Draw *d) { return d->kind == TRAIL ? 0 : 0xB47920 - STATE_AT; }
+
+static int Jumped(const float *a, const float *b)
+{
+    float turn = 0, move = 0, size = 0;
+    int i;
+
+    for (i = 0; i < 9; i++)
+        turn += fabsf(a[i] - b[i]);   /* limbs turn far in a step: only a different thing turns this much */
+    for (i = 9; i < 12; i++) {
+        move += (a[i] - b[i]) * (a[i] - b[i]);
+        size += b[i] * b[i];
+    }
+    return !(turn < 4.0f) || !(move < 1.0f + 0.25f * size);
+}
+
+static int g_match[MAX_DRAWS];
+
+/* A real cut: the camera is somewhere else, or looks another way, far beyond what it does in 1/60 s. */
+static int CameraCut(void)
+{
+    const float *a = g_camera[0], *b = g_camera[1];
+    double move = 0, reach = 0, da[3], db[3], la = 0, lb = 0, dot = 0, turn = 0;
+    int i;
+
+    for (i = 0; i < 3; i++) {
+        move += ((double)b[i] - a[i]) * ((double)b[i] - a[i]);
+        da[i] = (double)a[3 + i] - a[i];
+        db[i] = (double)b[3 + i] - b[i];
+        la += da[i] * da[i];
+        lb += db[i] * db[i];
+        dot += da[i] * db[i];
+    }
+    move = sqrt(move);
+    reach = sqrt(lb);
+    if (la > 0 && lb > 0) {
+        double c = dot / sqrt(la * lb);
+        turn = acos(c > 1 ? 1 : c < -1 ? -1 : c) * 180.0 / 3.14159265358979323846;
+    }
+    if (move > g_stat.camera_move)
+        g_stat.camera_move = move;
+    if (turn > g_stat.camera_turn)
+        g_stat.camera_turn = turn;
+    if (turn > 25.0 || (reach > 0 && move > 0.5 * reach)) {
+        if (g_stat.camera_cuts++ < 4)
+            Log("  camera cut: moved %.2f (it looks %.2f far), turned %.1f degrees", move, reach, turn);
+        return 1;
+    }
+    return 0;
+}
+
+/* Pairs the two steps' draws, measuring how much changed; 0 if the picture changed too much to be tweened (a camera
+ * cut, a new scene). */
+static int Pair(void)
+{
+    Draw *cur = g_draws[g_cur], *prev = g_draws[g_cur ^ 1];
+    int n = g_count[g_cur], m = g_count[g_cur ^ 1], i, k, cursor = 0, matched = 0, jumps = 0, moved = 0;
+
+    if (CameraCut()) {
+        g_stat.skipped[JUMPED_AWAY]++;
+        return 0;
+    }
+    for (i = 0; i < m; i++)
+        prev[i].used = 0;
+    for (i = 0; i < n; i++) {
+        int j = Match(&cur[i], prev, m, &cursor), kind = cur[i].kind;
+        g_stat.kept[kind]++;
+        if (j >= 0) {
+            const float *a = (const float *)(prev[j].state + MatrixAt(&cur[i]));
+            const float *b = (const float *)(cur[i].state + MatrixAt(&cur[i]));
+            double matrix = 0, points = 0;
+            matched++;
+            g_stat.paired[kind]++;
+            for (k = 0; k < 12; k++)
+                matrix += fabs((double)a[k] - b[k]);
+            for (k = 0; k < 3 * cur[i].nv; k++)
+                points += fabs((double)g_arena[g_cur][cur[i].vertices + k] -
+                               g_arena[g_cur ^ 1][prev[j].vertices + k]);
+            if (cur[i].nv)
+                points /= 3 * cur[i].nv;
+            g_stat.matrix[kind] += matrix;
+            g_stat.points[kind] += points;
+            if (matrix > g_stat.matrix_most[kind])
+                g_stat.matrix_most[kind] = matrix;
+            if (points > g_stat.points_most[kind])
+                g_stat.points_most[kind] = points;
+            if (matrix > 1e-4 || points > 1e-4) {
+                g_stat.moved[kind]++;
+                moved++;
+            }
+            if (Jumped(a, b) || points > 200.0) {
+                jumps++;
+                g_stat.jumped[kind]++;
+                j = -1;                  /* that one stays where the step has it */
+            }
+        }
+        g_match[i] = j;
+    }
+    if (matched * 10 < n * 7) {
+        g_stat.skipped[UNPAIRED]++;
+        return 0;
+    }
+    if (jumps * 2 > n) {
+        g_stat.skipped[JUMPED_AWAY]++;
+        return 0;
+    }
+    g_stat.steps++;
+    if (!moved)
+        g_stat.still++;
+    return 1;
+}
+
+typedef void (__cdecl *Draw17)(unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int,
+                               unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int,
+                               unsigned int, unsigned int, unsigned int, unsigned int, unsigned int);
+typedef void (__attribute__((fastcall)) *SortedFn)(const void *mesh);
+typedef void (__attribute__((fastcall)) *SortedTrailFn)(unsigned int, const float *, const float *, const float *,
+                                                        const float *);
+
+/* Draws the step's scene again, with each matrix and vertex array "alpha" of the way from the step before. */
+static void Replay(float alpha)
+{
+    static float points[3 * MAX_VERTICES];
+    const Draw *cur = g_draws[g_cur], *prev = g_draws[g_cur ^ 1];
+    unsigned char state[STATE_SIZE], lens[LENS_SIZE];
+    unsigned int layer = *(const volatile unsigned int *)0x164CA64;
+    unsigned int flag = *(const volatile unsigned int *)0x1630780;
+    unsigned int texture0 = *(const volatile unsigned int *)0x164BE0C;
+    unsigned int texture1 = *(const volatile unsigned int *)0x164BE10;
+    int i, k;
+
+    memcpy(state, (const void *)STATE_AT, STATE_SIZE);
+    memcpy(lens, (const void *)LENS_AT, LENS_SIZE);
+    Call(0x494C40, 0);                   /* the sorted list starts empty, as at the start of a step */
+    for (i = 0; i < g_count[g_cur]; i++) {
+        const Draw *d = &cur[i];
+        const Draw *from = g_match[i] >= 0 ? &prev[g_match[i]] : NULL;
+        const unsigned int *a = d->args;
+
+        if (d->flush)
+            Call(0x43B8C0, 0);
+        memcpy((void *)STATE_AT, d->state, STATE_SIZE);
+        memcpy((void *)LENS_AT, d->lens, LENS_SIZE);
+        *(volatile unsigned int *)0x164CA64 = d->layer;
+        *(volatile unsigned int *)0x1630780 = d->flag;
+        *(volatile unsigned int *)0x164BE0C = d->texture[0];
+        *(volatile unsigned int *)0x164BE10 = d->texture[1];
+        if (from) {
+            const float *f = (const float *)(from->state + MatrixAt(d));
+            const float *t = (const float *)(d->state + MatrixAt(d));
+            float *out = (float *)(STATE_AT + MatrixAt(d));
+            for (k = 0; k < 12; k++)
+                out[k] = f[k] + (t[k] - f[k]) * alpha;
+            /* a straight blend of two rotations is shorter than either: give each row its length back */
+            for (k = 0; k < 9; k += 3) {
+                float lf = sqrtf(f[k] * f[k] + f[k + 1] * f[k + 1] + f[k + 2] * f[k + 2]);
+                float lt = sqrtf(t[k] * t[k] + t[k + 1] * t[k + 1] + t[k + 2] * t[k + 2]);
+                float lo = sqrtf(out[k] * out[k] + out[k + 1] * out[k + 1] + out[k + 2] * out[k + 2]);
+                if (lo > 1e-6f) {
+                    float r = (lf + (lt - lf) * alpha) / lo;
+                    out[k] *= r;
+                    out[k + 1] *= r;
+                    out[k + 2] *= r;
+                }
+            }
+            for (k = 0; k < 12; k++)
+                g_stat.replayed[d->kind] += fabs((double)out[k] - t[k]);
+        }
+        for (k = 0; k < 3 * d->nv; k++) {
+            float t = g_arena[g_cur][d->vertices + k];
+            points[k] = from ? g_arena[g_cur ^ 1][from->vertices + k] * (1.0f - alpha) + t * alpha : t;
+            if (from)
+                g_stat.replayed[d->kind] += fabs((double)points[k] - t) / (3 * d->nv);
+        }
+        if (d->kind == TRAIL && from) {
+            /* the trail's points come by value: arguments 2 to 7 and 11 to 16 */
+            static const int point[12] = {2, 3, 4, 5, 6, 7, 11, 12, 13, 14, 15, 16};
+            unsigned int tween[17];
+            Draw17 volatile f = (Draw17)g_tramp[TRAIL];
+            memcpy(tween, d->args, sizeof tween);
+            for (k = 0; k < 12; k++) {
+                float u, v, w;
+                memcpy(&u, &from->args[point[k]], 4);
+                memcpy(&v, &d->args[point[k]], 4);
+                if (!(fabsf(v - u) < 200.0f))
+                    continue;
+                w = u + (v - u) * alpha;
+                memcpy(&tween[point[k]], &w, 4);
+                g_stat.replayed[TRAIL] += fabs((double)w - v);
+            }
+            f(tween[0], tween[1], tween[2], tween[3], tween[4], tween[5], tween[6], tween[7], tween[8], tween[9],
+              tween[10], tween[11], tween[12], tween[13], tween[14], tween[15], tween[16]);
+            continue;
+        }
+        switch (d->kind) {
+        case MESH:
+        case TRAIL: {
+            Draw17 volatile f = (Draw17)g_tramp[d->kind];
+            f(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15],
+              a[16]);
+            break;
+        }
+        case SORTED: {
+            SortedFn volatile f = (SortedFn)g_tramp[SORTED];
+            unsigned int mesh[5];
+            memcpy(mesh, d->mesh, sizeof mesh);
+            if (a[0]) {
+                /* as at the step: positions in between, faces and attributes (which the list keeps a pointer to) the
+                 * step's copies; texture coordinates are never touched */
+                if (d->nv)
+                    mesh[0] = (unsigned int)points;
+                if (d->faces >= 0 && d->attributes >= 0) {
+                    mesh[2] = (unsigned int)(g_arena[g_cur] + d->faces);
+                    mesh[4] = (unsigned int)(g_arena[g_cur] + d->attributes);
+                }
+                f(mesh);
+            }
+            break;
+        }
+        case SORTED_TRAIL: {
+            SortedTrailFn volatile f = (SortedTrailFn)g_tramp[SORTED_TRAIL];
+            if (d->nv)
+                f(a[0], points, points + 3, points + 6, points + 9);
+            break;
+        }
+        case SORTED_STAGE:
+            Call(g_tramp[SORTED_STAGE], 0);
+            break;
+        }
+    }
+    memcpy((void *)STATE_AT, state, STATE_SIZE);
+    memcpy((void *)LENS_AT, lens, LENS_SIZE);
+    *(volatile unsigned int *)0x164CA64 = layer;
+    *(volatile unsigned int *)0x1630780 = flag;
+    *(volatile unsigned int *)0x164BE0C = texture0;
+    *(volatile unsigned int *)0x164BE10 = texture1;
+}
+
+/* The sky's column goes round at 2560: take the short way. */
+static unsigned int Between(unsigned int from, unsigned int to, float alpha, int wrap)
+{
+    int d = (int)(to - from), v;
+
+    if (wrap) {
+        d = ((d % wrap) + wrap) % wrap;
+        if (d > wrap / 2)
+            d -= wrap;
+    }
+    if (d > 200 || d < -200)
+        return to;
+    v = (int)from + (int)(d * alpha);
+    if (wrap)
+        v = ((v % wrap) + wrap) % wrap;
+    return (unsigned int)v;
+}
+
+/* One picture at "alpha" into the game's back buffer: the main loop's drawing (0x4AE2C0 on) done again. */
+static void DrawFrame(float alpha, int filled, int sky_between)
+{
+    unsigned int state = *(const volatile unsigned int *)0x20FFD08, sub = *(const volatile unsigned int *)0x20FFD10;
+    unsigned int base, pitch;
+    int i;
+
+    for (i = 0; i < SAVED; i++)
+        *(volatile unsigned int *)g_saved_at[i] = g_before[i];
+    if (sky_between) {           /* 16062F8 and 1615E68 are columns, 16062FC the row */
+        *(volatile unsigned int *)0x16062F8 = Between(g_before_prev[4], g_before[4], alpha, 2560);
+        *(volatile unsigned int *)0x16062FC = Between(g_before_prev[5], g_before[5], alpha, 0);
+        *(volatile unsigned int *)0x1615E68 = Between(g_before_prev[6], g_before[6], alpha, 2560);
+    }
+    g_sky_drawn = 0;
+    g_filled = 0;
+
+    /* the coverage mask, as the main loop sets it up */
+    if (state == 5)
+        Call(0x475CF0, 0);
+    else if (state == 6 && sub == 0x1E)
+        Call(0x475C90, 0);
+    else if (state == 6 && sub == 0x16)
+        Call(0x475CA0, 0);
+    else
+        Call(0x43B900, 0);
+
+    Replay(alpha);
+
+    if (filled) {
+        unsigned int k = *(const volatile unsigned int *)0x164BE08;
+        if (k < 9 || (k >= 10 && k < 19)) {
+            const unsigned char *c = (const unsigned char *)0x1649D30 + 3 * (k < 9 ? k : k - 10);
+            CallFill(c[0], c[1], c[2]);
+        }
+    }
+    Call(0x41BED0, 0x2100160);
+    if (!*(const volatile int *)0x158EA58)
+        return;                                              /* not locked */
+    pitch = *(const volatile unsigned int *)0x2100170;
+    base = *(const volatile unsigned int *)0x2100184;
+    *(volatile unsigned int *)ADDR_PITCH_3D = pitch;
+    *(volatile unsigned int *)ADDR_BASE_3D = base;
+    Call(0x475B20, 0);
+    Call(0x4896D0, 0x2100160);
+    Before3D();
+    *(volatile unsigned int *)ADDR_BASE_3D = base + GAME_INT(ADDR_VIEW_Y) * pitch + g_view_x_3d * 2;
+    Call(*(const volatile int *)0x1649CE8 ? 0x43B8F0 : 0x43B8E0, 0);
+    Call(0x494FB0, 0);
+    *(volatile unsigned int *)ADDR_BASE_3D = base;
+    Call(0x48E930, 0x2100160);
+    Call(0x41BF10, 0);
+}
+
+static void WaitUntil(LONGLONG due)
+{
+    LARGE_INTEGER t;
+
+    QueryPerformanceCounter(&t);
+    while (t.QuadPart < due) {
+        if (due - t.QuadPart > g_qpc_freq / 500)
+            Sleep(1);
+        else
+            YieldProcessor();
+        QueryPerformanceCounter(&t);
+    }
+}
+
+/* The step's own picture kept aside while the in-between ones are drawn over it. */
+static int Hold(unsigned short *hold, int back)
+{
+    DDSURFACEDESC d;
+    int row;
+
+    memset(&d, 0, sizeof d);
+    d.dwSize = sizeof d;
+    if (FAILED(IDirectDrawSurface_Lock(g_own, NULL, &d, DDLOCK_WAIT, NULL)))
+        return 0;
+    for (row = 0; row < g_wide_h; row++) {
+        void *line = (char *)d.lpSurface + row * d.lPitch;
+        if (back)
+            memcpy(line, hold + row * g_wide_w, g_wide_w * 2);
+        else
+            memcpy(hold + row * g_wide_w, line, g_wide_w * 2);
+    }
+    IDirectDrawSurface_Unlock(g_own, NULL);
+    return 1;
+}
+
+/* A Flip is about to happen: the time since the one before. */
+static void CountFlip(int what)                 /* 0 an in-between frame, 1 the game's own Flip */
+{
+    static const double edge[7] = {2, 6, 7.5, 9.2, 10.5, 14, 19};
+    LARGE_INTEGER t;
+    double ms;
+    int i;
+
+    double in_turn;
+
+    QueryPerformanceCounter(&t);
+    in_turn = g_qpc_freq ? (t.QuadPart - g_turn_start) * 1000.0 / g_qpc_freq : 0;
+    if (g_qpc_freq && g_stat.last_flip) {
+        ms = (t.QuadPart - g_stat.last_flip) * 1000.0 / g_qpc_freq;
+        if (ms < 100.0) {
+            for (i = 0; i < 7 && ms >= edge[i]; i++)
+                ;
+            g_stat.gaps[i]++;
+            g_stat.gap_sum += ms;
+            if (!g_stat.gap_n || ms < g_stat.gap_low)
+                g_stat.gap_low = ms;
+            if (ms > g_stat.gap_high)
+                g_stat.gap_high = ms;
+            g_stat.gap_n++;
+        }
+        if (ms >= 12.0 && ms < 100.0 && g_stat.long_gaps++ < 6)
+            Log("  gap %.1f ms: %s flip %.1f ms into its step, after an %s flip %.1f ms into its step", ms,
+                what ? "a step's" : "an in-between", in_turn, g_stat.last_what ? "own" : "in-between",
+                g_stat.last_in_turn);
+    }
+    g_stat.last_flip = t.QuadPart;
+    g_stat.last_what = what;
+    g_stat.last_in_turn = in_turn;
+}
+
+static void Report(int frames, int dropped, int cuts, int steps, double drawn_ms)
+{
+    static const char *const name[KINDS] = {"meshes", "trails", "fighter meshes (sorted list)", "sorted trails",
+                                            "stage pieces"};
+    int k, st = g_stat.steps ? g_stat.steps : 1;
+
+    Log("interpolation: %.1f frames a second of 3D (asked %d), %d left out as late, %.1f ms a drawn frame, "
+        "%d cuts", steps ? frames * (double)GAME_RATE / steps : 0.0, g_rate, dropped, drawn_ms, cuts);
+    for (k = 0; k < KINDS; k++)
+        if (g_stat.kept[k])
+            Log("  %s: %.1f a step, %d%% paired, %d%% of those changed, %d jumped; matrix change %.3f (most %.3f), "
+                "vertex change %.3f (most %.3f); replayed %.3f from the step's", name[k],
+                (double)g_stat.kept[k] / st, g_stat.paired[k] * 100 / g_stat.kept[k],
+                g_stat.paired[k] ? g_stat.moved[k] * 100 / g_stat.paired[k] : 0, g_stat.jumped[k],
+                g_stat.paired[k] ? g_stat.matrix[k] / g_stat.paired[k] : 0.0, g_stat.matrix_most[k],
+                g_stat.paired[k] ? g_stat.points[k] / g_stat.paired[k] : 0.0, g_stat.points_most[k],
+                g_stat.in_between ? g_stat.replayed[k] / g_stat.in_between : 0.0);
+    Log("  steps tweened %d, of them with nothing changed %d; in-between frames %d at alpha %.2f to %.2f "
+        "(average %.2f), step frames %d", g_stat.steps, g_stat.still, g_stat.in_between, g_stat.alpha_low,
+        g_stat.alpha_high, g_stat.in_between ? g_stat.alpha_sum / g_stat.in_between : 0.0, g_stat.at_one);
+    Log("  pictures of 3D %d (%d of them outside the fight's scene function); tweened %d; no frame between because: "
+        "no lock %d, paused or not 16-bit %d, no step before %d, hardly any draws %d, unpaired %d, too much jumped "
+        "(camera cut) %d, too late %d, too many draws or arrays %d", g_stat.pictures, g_stat.outside_fight,
+        g_stat.steps, g_stat.skipped[NOT_DRAWN], g_stat.skipped[PAUSED], g_stat.skipped[NO_STEP_BEFORE],
+        g_stat.skipped[FEW_DRAWS], g_stat.skipped[UNPAIRED], g_stat.skipped[JUMPED_AWAY], g_stat.skipped[LATE],
+        g_stat.skipped[FULL]);
+    Log("  time between flips: %.1f to %.1f ms, average %.2f; <2: %d, 2-6: %d, 6-7.5: %d, 7.5-9.2: %d, "
+        "9.2-10.5: %d, 10.5-14: %d, 14-19: %d, 19+: %d", g_stat.gap_low, g_stat.gap_high,
+        g_stat.gap_n ? g_stat.gap_sum / g_stat.gap_n : 0.0, g_stat.gaps[0], g_stat.gaps[1], g_stat.gaps[2],
+        g_stat.gaps[3], g_stat.gaps[4], g_stat.gaps[5], g_stat.gaps[6], g_stat.gaps[7]);
+    Log("  camera: most moved %.2f and turned %.1f degrees in a step, %d cuts; long gaps %d; in-between Flip call "
+        "%.2f ms (most %.2f); 2D sprites not tweened %.1f a step", g_stat.camera_move, g_stat.camera_turn,
+        g_stat.camera_cuts, g_stat.long_gaps, g_stat.presents ? g_stat.present_sum / g_stat.presents : 0.0,
+        g_stat.present_high, g_stat.sprite_steps ? (double)g_stat.sprites / g_stat.sprite_steps : 0.0);
+    Log("  step's picture ready %.2f ms after the step began (most %.2f); shown %.2f ms from the step's end "
+        "(%.2f to %.2f): the screen runs that much behind the step", g_stat.ready_n ? g_stat.ready_sum /
+        g_stat.ready_n : 0.0, g_stat.ready_high, g_stat.step_n ? g_stat.step_sum / g_stat.step_n : 0.0,
+        g_stat.step_low, g_stat.step_high);
+}
+
+static struct {
+    int frames, dropped, drawn;
+    LONGLONG spent;
+} g_totals;
+
+/* The frames that come before a step's own picture in its 1/60 s; returns early, noting why, if there can be none. */
+static void Tween(IDirectDrawSurface *primary)
+{
+    static unsigned short *hold;
+    static double next = 1.0, cost;          /* the next frame's place in steps; milliseconds a replay takes */
+    static unsigned int last_turn;
+    float alpha[8];
+    int n = 0, i, filled = g_filled, drew3d = g_drew3d, held = 0, shown_step = 0;
+    unsigned int after[SAVED];
+    LONGLONG step, limit;
+    LARGE_INTEGER t0, t1;
+    double ms;
+
+    if (!g_snapped) {
+        g_stat.skipped[NOT_DRAWN]++;
+        return;
+    }
+    if (GAME_INT(ADDR_INTERLACE) || GAME_INT(ADDR_PAUSED) || GAME_INT(ADDR_MODE_BPP) != 16 ||
+        GAME_PTR(IDirectDrawSurface, ADDR_BACK) != g_own) {
+        g_stat.skipped[PAUSED]++;
+        return;
+    }
+    if (g_draws_turn[g_cur ^ 1] != g_turn - 1) {
+        g_stat.skipped[NO_STEP_BEFORE]++;
+        return;
+    }
+    if (g_count[g_cur] < 4) {
+        g_stat.skipped[FEW_DRAWS]++;
+        return;
+    }
+    if (g_count[g_cur] >= MAX_DRAWS || g_arena_over) {
+        g_stat.skipped[FULL]++;
+        return;
+    }
+    if (!hold)
+        hold = VirtualAlloc(NULL, 1920 * VIEW_H * 2, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!hold)
+        return;
+
+    step = g_qpc_freq / GAME_RATE;
+    limit = g_turn_start + step;
+    QueryPerformanceCounter(&t0);
+    ms = (t0.QuadPart - g_turn_start) * 1000.0 / g_qpc_freq;
+    g_stat.ready_sum += ms;
+    g_stat.ready_n++;
+    if (ms > g_stat.ready_high)
+        g_stat.ready_high = ms;
+
+    /* this step's frames: every 60/rate of a step */
+    if (last_turn != g_turn - 1)
+        next = (double)GAME_RATE / g_rate;
+    last_turn = g_turn;
+    while (next <= 1.0005 && n < 8) {
+        alpha[n++] = (float)(next > 0.999 ? 1.0 : next);
+        next += (double)GAME_RATE / g_rate;
+    }
+    next -= 1.0;
+    if (!n)
+        return;                                 /* no frame falls in this step (not at rates over 60) */
+    if (!Pair())
+        return;
+    for (i = 0; i < SAVED; i++)
+        after[i] = *(const volatile unsigned int *)g_saved_at[i];
+
+    for (i = 0; i < n; i++) {
+        LONGLONG due = g_turn_start + (LONGLONG)(alpha[i] * (double)step);
+
+        if (alpha[i] >= 0.999f) {               /* the step's own picture */
+            shown_step = 1;
+            break;
+        }
+        QueryPerformanceCounter(&t0);
+        if (t0.QuadPart + (LONGLONG)(cost * g_qpc_freq / 1000.0) > limit) {
+            g_stat.skipped[LATE]++;             /* would make the next step late */
+            g_totals.dropped++;
+            cost *= 0.98;                       /* try again now and then */
+            continue;
+        }
+        if (!held && !(held = Hold(hold, 0)))
+            break;
+        DrawFrame(alpha[i], filled, g_before_prev_turn == g_turn - 1);
+        QueryPerformanceCounter(&t1);
+        g_totals.spent += t1.QuadPart - t0.QuadPart;
+        g_totals.drawn++;
+        ms = (t1.QuadPart - t0.QuadPart) * 1000.0 / g_qpc_freq;
+        cost = cost ? cost * 0.9 + 0.1 * ms : ms;
+        if (!g_stat.in_between || alpha[i] < g_stat.alpha_low)
+            g_stat.alpha_low = alpha[i];
+        if (alpha[i] > g_stat.alpha_high)
+            g_stat.alpha_high = alpha[i];
+        g_stat.alpha_sum += alpha[i];
+        g_stat.in_between++;
+        WaitUntil(due);
+        g_totals.frames++;
+        if (i == n - 1)
+            break;                              /* left in the surface for the game's Flip */
+        FillAround();
+        Stretch();
+        CountFlip(0);
+        QueryPerformanceCounter(&t0);
+        IDirectDrawSurface_Flip(primary, NULL, DDFLIP_WAIT);
+        QueryPerformanceCounter(&t1);
+        ms = (t1.QuadPart - t0.QuadPart) * 1000.0 / g_qpc_freq;
+        g_stat.present_sum += ms;
+        g_stat.presents++;
+        if (ms > g_stat.present_high)
+            g_stat.present_high = ms;
+    }
+    for (i = 0; i < SAVED; i++)
+        *(volatile unsigned int *)g_saved_at[i] = after[i];
+
+    if (shown_step || !held) {
+        /* the step's own picture goes last (at rates like 75 a step's time may end between two steps) */
+        if (held) {
+            Hold(hold, 1);
+            g_drew3d = drew3d;
+        }
+        if (shown_step) {
+            WaitUntil(limit);
+            g_stat.at_one++;
+        }
+        g_totals.frames++;
+        QueryPerformanceCounter(&t1);
+        ms = (t1.QuadPart - limit) * 1000.0 / g_qpc_freq;
+        g_stat.step_sum += ms;
+        if (!g_stat.step_n || ms < g_stat.step_low)
+            g_stat.step_low = ms;
+        if (!g_stat.step_n || ms > g_stat.step_high)
+            g_stat.step_high = ms;
+        g_stat.step_n++;
+    }
+
+}
+
+/* The 2D pictures the overlay draws (FUN_0048E930): they are placed by the step and stay there between steps. */
+static void CountSprites(void)
+{
+    int block, i;
+
+    for (block = 0; block < 5; block++) {
+        const volatile int *used = (const volatile int *)(0x16C522C + block * 0xC88);
+        const volatile int *entry = (const volatile int *)(0x1608BAC + block * 0x28A0);
+        if ((unsigned int)used == 0x16C77C4 || !*used)
+            continue;
+        for (i = 0; i < 0x208; i++, entry += 5)
+            if (entry[-3] && entry[0] < 400)
+                g_stat.sprites++;
+    }
+    g_stat.sprite_steps++;
+}
+
+/* At the Flip of a step's own picture: draws and shows the frames that come before it. The game's Flip, which follows,
+ * shows whatever is left in the surface. */
+static void Interpolate(void)
+{
+    static unsigned int done_turn;
+    static DWORD since;
+    IDirectDrawSurface *primary = GAME_PTR(IDirectDrawSurface, ADDR_PRIMARY);
+    int before, pictures;
+
+    /* once a turn, for turns that drew 3D: any scene, a fight or not */
+    if (g_rate <= GAME_RATE || !g_live || !g_own || !primary || done_turn == g_turn || !g_count[g_cur] ||
+        g_draws_turn[g_cur] != g_turn)
+        return;
+    done_turn = g_turn;
+    g_stat.pictures++;
+    CountSprites();
+    if (!g_fight)
+        g_stat.outside_fight++;
+    before = g_totals.frames;
+    Tween(primary);
+    if (g_totals.frames == before)
+        g_totals.frames++;                      /* only the step's own picture */
+
+    if (!since)
+        since = GetTickCount();
+    if (GetTickCount() - since >= 10000) {
+        LONGLONG last = g_stat.last_flip;
+        pictures = g_stat.pictures;
+        Report(g_totals.frames, g_totals.dropped, g_stat.skipped[JUMPED_AWAY], pictures,
+               g_totals.drawn ? g_totals.spent * 1000.0 / g_qpc_freq / g_totals.drawn : 0.0);
+        since = GetTickCount();
+        memset(&g_totals, 0, sizeof g_totals);
+        memset(&g_stat, 0, sizeof g_stat);
+        g_stat.last_flip = last;
+    }
+}
+
 __attribute__((used, force_align_arg_pointer))
 static void __cdecl BeforeFlip(void)
 {
@@ -1024,8 +1923,10 @@ static void __cdecl BeforeFlip(void)
         logged = 1;
         Log("first frame presented");
     }
+    Interpolate();
     FillAround();
     Stretch();
+    CountFlip(1);
     g_drew3d = 0;
     g_sky_drawn = 0;
     g_filled = 0;
@@ -1469,6 +2370,93 @@ static void InstallFov(void)
     Apply(p, n, "field of view and sky");
 }
 
+/* INI FrameRate: native (60, no interpolation) or one of the listed rates. */
+static void ReadRate(void)
+{
+    static const int rates[] = {60, 75, 90, 100, 120, 144, 165, 180, 240, 360};
+    char text[32];
+    int asked, rate = GAME_RATE, i, best = 1000;
+    static int said;
+
+    GetPrivateProfileStringA(SECTION, "FrameRate", "120", text, sizeof text, g_inipath);
+    asked = atoi(text);                        /* "native" reads as 0 */
+    for (i = 0; asked > 0 && i < (int)(sizeof rates / sizeof rates[0]); i++)
+        if (abs(rates[i] - asked) < best) {
+            best = abs(rates[i] - asked);
+            rate = rates[i];
+        }
+    if (!g_interp_ok)
+        rate = GAME_RATE;
+    if (!said || rate != g_rate) {
+        said = 1;
+        Log("frame rate %s: %d frames per second%s", text, rate,
+            !g_interp_ok ? " (interpolation needs the wide screen with Presentation = buffer)" :
+            rate == GAME_RATE ? ", the game's own" : " by interpolation in fights");
+    }
+    g_rate = rate;
+}
+
+static void InstallInterpolation(void)
+{
+    /* the entries of the drawing functions: the whole instructions that the jmp covers */
+    static const struct {
+        unsigned int at;
+        int size;
+        unsigned char bytes[6];
+        const void *hook;
+        const char *what;
+    } entry[KINDS] = {
+        {0x4B5370, 5, {0x55, 0x8B, 0xEC, 0x50, 0x53}, (const void *)RecordMesh, "meshes recorded"},
+        {0x4B78C0, 5, {0x55, 0x8B, 0xEC, 0x50, 0x53}, (const void *)RecordTrail, "trails recorded"},
+        {0x495320, 5, {0x83, 0xEC, 0x54, 0x53, 0x55}, (const void *)RecordSorted, "sorted list meshes recorded"},
+        {0x496BA0, 6, {0x8B, 0x02, 0x53, 0x55, 0x8B, 0xE9}, (const void *)RecordSortedTrail,
+         "sorted list trails recorded"},
+        {0x496B40, 6, {0x8B, 0x0D, 0x08, 0xBE, 0x64, 0x01}, (const void *)RecordSortedStage,
+         "sorted list stage pieces recorded"},
+    };
+    static const unsigned char scene[6] = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x0C};
+    Patch p[KINDS + 1];
+    unsigned char *c, *start;
+    unsigned int flag = (unsigned int)&g_fight;
+    int i;
+
+    if (!g_wide_w || !g_buffered || !Cave()) {
+        Log("interpolation off: it needs the wide screen with Presentation = buffer");
+        return;
+    }
+    memset(p, 0, sizeof p);
+    for (i = 0; i < KINDS; i++) {
+        c = start = g_cave + g_cave_used;
+        memcpy(c, entry[i].bytes, entry[i].size);
+        c = CaveJump(c + entry[i].size, entry[i].at + entry[i].size);
+        g_cave_used += (int)(c - start);
+        g_tramp[i] = (unsigned int)start;
+        p[i].addr = entry[i].at;
+        p[i].size = entry[i].size;
+        memcpy(p[i].expect, entry[i].bytes, entry[i].size);
+        p[i].hook = entry[i].hook;
+        p[i].jump = 1;
+        p[i].what = entry[i].what;
+    }
+    /* the fight's scene: mov byte [g_fight], 1, then the function's own start */
+    c = start = g_cave + g_cave_used;
+    *c++ = 0xC6, *c++ = 0x05;
+    memcpy(c, &flag, 4);
+    c += 4;
+    *c++ = 1;
+    memcpy(c, scene, sizeof scene);
+    c = CaveJump(c + sizeof scene, 0x443460 + sizeof scene);
+    g_cave_used += (int)(c - start);
+    p[KINDS].addr = 0x443460;
+    p[KINDS].size = 6;
+    memcpy(p[KINDS].expect, scene, sizeof scene);
+    p[KINDS].hook = start;
+    p[KINDS].jump = 1;
+    p[KINDS].what = "fight scene noted";
+    FlushInstructionCache(GetCurrentProcess(), g_cave, 4096);
+    g_interp_ok = Apply(p, KINDS + 1, "interpolation");
+}
+
 static void Install(void)
 {
     const Patch timing[] = {
@@ -1529,10 +2517,16 @@ static void Install(void)
         GetPrivateProfileStringA("LastBronxTweaks", "Wide3D", "on", text, sizeof text, g_inipath);
         if (lstrcmpiA(text, "off"))
             g_wide3d = Install3D();
+        /* the sorted list (fighters) drops polygons past a guard of 512 around the 640 columns: move its right edge */
+        if (g_wide3d && GAME_INT(ADDR_GUARD_RIGHT) == 1151) {
+            *(volatile int *)ADDR_GUARD_RIGHT = g_wide_w + 511;
+            Log("sorted list guard widened to %d", g_wide_w + 511);
+        }
         else
             Log("wide 3D off: the 4:3 picture in the middle");
     }
     InstallFov();
+    InstallInterpolation();
     CheckIni();
 }
 

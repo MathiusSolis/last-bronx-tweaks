@@ -260,6 +260,79 @@ where the FieldOfView range stops: 4:3 34.7-102.7, 16:9 45.3-118.1, 2560x1080 58
 A camera looking up further than that (not measured) sees the flat colour above the panorama. Only the first stage's
 position was measured in a picture.
 
+### Interpolation (mod 0.7.0, INI FrameRate)
+
+The game has no separate draw phase for the 3D: the step's code submits each mesh as it goes, to FUN_004B5370
+(3 cdecl arguments: two tables and the vertex stream), or FUN_004B78C0 (17, the trails). Both read the model-view matrix
+and the projection from globals (0xB478F0 to 0xB479E0: trail matrix at 0xB478F0, mesh matrix at 0xB47920 as 9
+rotation and 3 translation floats, centre 0xB479D0, focal lengths 0xB47968), filled from the matrix stack by
+FUN_00433510. They clip, project and file polygons in a depth table; FUN_004CAED0 moves that to the draw list (also at
+each viewport change, which makes a layer), and the main loop rasterizes it (FUN_004C70C0 / 004CB210 with the mask,
+FUN_00494FB0 for the sorted list, which it empties), with the 2D before and after (FUN_004896D0, FUN_0048E930).
+The fight scene is submitted by FUN_00443460 (camera FUN_00404720, one matrix per fighter and part, FUN_004A4780).
+
+So an in-between picture needs no game logic: the mod records the calls of each step with the globals they read,
+replays them with the matrices part of the way from the step before (meshes matched by address and order; the models
+are rigid parts, so camera and fighters move together), then repeats the main loop's drawing (mask, fill colour, lock,
+2D, rasterizers, unlock) into its own surface and flips. The values that drawing consumes (sky flags and columns, the
+sorted list's count) are saved and restored. The sky's column and row are interpolated too.
+
+Not interpolated: the sorted list's polygons (already projected: particles and billboards stay at the step's place),
+the 2D, the trail positions (only their camera), pictures outside FUN_00443460, a step whose draws mostly do not match
+(camera cut), a matrix that jumps, pause, interlaced mode. Frames are spread from the step's scheduled start, at
+alpha = k * 60 / rate of the step, so the screen runs up to one step behind; a frame that would make the next step late
+is left out.
+
+Not verified in the game: that replaying is free of side effects, that the recorded vertex data is still there at
+replay (stack arrays are copied; static buffers rewritten within a step would repeat their last content), and the
+processor time a 1728x480 frame takes.
+
+### 0.7.0 was not smooth: the sorted list was not interpolated (mod 0.7.1)
+
+0.7.0 reached 120 frames a second with 7 or 8 recorded draws a step: too few for a fight. The other polygons go to the
+sorted list (0x16C06A0, count 0x164CA60), projected when they are submitted: FUN_00495320 (meshes: ecx points to
+{vertices, count, faces, count, attributes}; used by the state functions that draw the characters), FUN_00496BA0 and
+FUN_00496B40. 0.7.0 redrew that list with the step's positions, so what is in it moved 60 times a second. 0.7.1 records
+those three too (with the matrix, the centre and focal lengths at 0x59FEC0 and the vertex arrays), empties the list
+(FUN_00494C40) and replays them with matrices and vertices interpolated. That the fighters are in this list is read from
+the code; the log's counts say so or not.
+
+The sorted list also drops polygons outside a guard rectangle (0xB23118: -512, -512, 1151, 991), made for 640 columns:
+at 32:9 (1728 columns) its right part was lost. 0.7.1 moves the right edge to W + 511.
+
+The 10 s log gives, for each kind of draw, how many a step, how many pair and change, the size of the matrix and vertex
+changes, how far the replayed values are from the step's; the tweened steps where nothing changed (a 30 Hz animation
+would show as about half); the in-between fractions; the time between flips; and when the step's picture is ready and
+shown.
+
+### Fighter textures and skipped steps (mod 0.7.2)
+
+In 0.7.1 player 1's textures broke: each polygon of the sorted list takes the texture globals 0x164BE0C / 0x164BE10 as
+they are when it is added, and the character drawing sets them per fighter (FUN_00499720 / 00499740). The replay did
+not restore them, so in the in-between frames both fighters took what was set last (player 2's). 0.7.2 records them
+with each draw, matches draws by them too, and also keeps copies of each sorted mesh's face and attribute arrays
+(7 and 8 dwords a face). Only positions and matrices are interpolated; texture data never is.
+
+Many steps got no in-between frame. 0.7.1 tweened only turns that ran the fight's scene function (0x443460) with a
+snapshot from the turn before; 0.7.2 tweens any turn that drew 3D and whose draws pair with the one before, and the
+log counts why a picture had no frame before it.
+
+### Cuts and what still moves at 60 (mod 0.7.3)
+
+0.7.2 called many fighting steps a camera cut (22 in 10 s): it rejected a step when a quarter of the draws "jumped",
+and a jump was a rotation change that fast limbs reach. 0.7.3 reads the camera itself (eye 0x2124D18, look-at
+0x2124D24, set by FUN_004055F0): a cut is a turn over 25 degrees or a move over half the distance it looks, in one
+step. A single draw is left at the step's pose only if it changes beyond what one thing can. Blended rotations keep
+their rows' length. The trails of FUN_004B78C0 now have their points interpolated as well as their camera.
+
+Interpolated: all meshes and both polygon lists (fighters, stage pieces and whatever else is drawn through them; whether
+shadows and particles all are has not been checked), matrices and vertices, trails, the sky's column and row. Not interpolated: the HUD and the 2D
+pictures of FUN_004896D0 / FUN_0048E930 (the log counts the latter), the cloth simulation's steps (it runs in the
+game's drawing and is not re-run).
+
+The long gaps between flips are not explained yet; the log now shows the first ones of each window with the kind of
+flip and its time into the step, and how long the mod's Flip calls take.
+
 ### A taller picture (higher internal resolution), not implemented
 
 Wanted later as a menu option (960x720, 1280x960, 1440x1080, 1920x1080). What it needs besides the above:
